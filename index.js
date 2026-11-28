@@ -125,12 +125,23 @@ function cleanupExpiredEntries() {
 }
 
 function withTimeout(promise, ms, timeoutMessage) {
-  return Promise.race([
-    promise,
-    new Promise((_, reject) =>
-      setTimeout(() => reject(new TimeoutError(timeoutMessage)), ms)
-    ),
-  ]);
+  return new Promise((resolve, reject) => {
+    const timeout = setTimeout(
+      () => reject(new TimeoutError(timeoutMessage)),
+      ms,
+    );
+
+    Promise.resolve(promise).then(
+      (value) => {
+        clearTimeout(timeout);
+        resolve(value);
+      },
+      (error) => {
+        clearTimeout(timeout);
+        reject(error);
+      },
+    );
+  });
 }
 
 async function safeRespond(interaction, payload) {

@@ -90,14 +90,27 @@ module.exports = {
         let displayName;
 
         if (action === 'player') {
-            const player = interaction.options.getMember('player');
-            if (player.user.bot) {
-                console.log(`⚠️ [VALIDATION] /edit-database target ${player.displayName} (${player.id}) is a bot; command terminated.`);
+            const playerUser = interaction.options.getUser('player');
+            if (!playerUser) {
+                return interaction.editReply({ content: '❌ Could not resolve the selected player.', flags: MessageFlags.Ephemeral });
+            }
+
+            const player = interaction.options.getMember('player')
+                || await interaction.guild.members.fetch(playerUser.id).catch(() => null);
+            if (!player) {
+                return interaction.editReply({
+                    content: `❌ <@${playerUser.id}> is not currently a member of this server.`,
+                    flags: MessageFlags.Ephemeral,
+                });
+            }
+
+            if (playerUser.bot) {
+                console.log(`⚠️ [VALIDATION] /edit-database target ${player.displayName} (${playerUser.id}) is a bot; command terminated.`);
                 return interaction.editReply({ content: `❌ You cannot change a bot's data.` });
             }
 
-            targetId = player.id;
-            displayName = player.displayName || player.user.username;
+            targetId = playerUser.id;
+            displayName = player.displayName || playerUser.globalName || playerUser.username;
         } else if (action === 'team') {
             targetId = interaction.options.getString('team');
             displayName = builderHelpers.getFormattedTeamName(targetId);

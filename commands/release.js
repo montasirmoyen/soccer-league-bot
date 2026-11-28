@@ -3,6 +3,15 @@ const database = require('../db/database');
 const constants = require('../config/constants');
 const builderHelpers = require('../utils/builder-helpers');
 const { buildPSLEmbed } = require('../utils/embed-helpers');
+const {
+  validateSheetContract,
+  getContractData,
+  updatePlayerTeamInSheet,
+  formatCurrency,
+  formatBudgetChange,
+  isPlayerAssignedToTeam,
+} = require('../utils/spreadsheet-helpers');
+const { getRobloxUserProfile } = require('../utils/roblox-helpers');
 const { safeRoleRemove, safeFetchMember } = require('../utils/discord-helpers');
 const { canManageTeam, isLeagueAdmin, requireOfficialGuild } = require('../utils/validations');
 const { updateTeamsRoster } = require('../utils/roster-updater');
@@ -14,17 +23,32 @@ module.exports = {
     .setDescription('Release a player / staff member from their team contract')
     .addUserOption((option) =>
       option
-          .setName('player')
-          .setDescription('Player to release')
-          .setRequired(true),
+        .setName('player')
+        .setDescription('Player to release')
+        .setRequired(true),
     ),
 
   async execute(interaction) {
     if (!await requireOfficialGuild(interaction)) return;
 
-    const targetMember = interaction.options.getMember('player');
     const targetUser = interaction.options.getUser('player');
-    const displayName = targetMember.displayName || targetUser.username;
+    if (!targetUser) {
+      return interaction.editReply({
+        content: '❌ Could not resolve the selected player.',
+        flags: MessageFlags.Ephemeral,
+      });
+    }
+
+    const targetMember = interaction.options.getMember('player')
+      || await interaction.guild.members.fetch(targetUser.id).catch(() => null);
+    if (!targetMember) {
+      return interaction.editReply({
+        content: `❌ <@${targetUser.id}> is not currently a member of this server.`,
+        flags: MessageFlags.Ephemeral,
+      });
+    }
+
+    const displayName = targetMember.displayName || targetUser.globalName || targetUser.username;
     const userId = targetUser.id;
 
     if (targetUser.bot) {
@@ -51,7 +75,7 @@ module.exports = {
     }
 
     const playerTeam = activeContract.teamName;
-    const teamInfo = await database.getTeamInfo(playerTeam);
+    let teamInfo = await database.getTeamInfo(playerTeam);
     const formattedTeamName = `**${builderHelpers.getFormattedTeamName(playerTeam)}**`;
 
     if (!canManageTeam(interaction.member, teamInfo)) {
@@ -90,23 +114,127 @@ module.exports = {
         });
       }
 
-      const isManager = teamInfo.manager === userId;
-      const isAssistant = teamInfo.assistantManager === userId;
-      const isStaff = isManager || isAssistant;
-      const staffRole = isManager ? 'manager' : 'assistant';
-      const globalStaffRoleId = isManager ? constants.MANAGER_ROLE_ID : constants.ASSISTANT_MANAGER_ROLE_ID;
-      const staffRoleName = isManager ? 'Manager' : 'Assistant Manager';
+      const robloxData = await getRobloxUserProfile(displayName);
+      const sheetCheck = await validateSheetContract({
+        interaction,
+        command: 'release',
+        playerRobloxId: robloxData?.id,
+        playerDisplayName: displayName,
+        userId,
+        teamName: activeContract.teamName,
+        formattedTeamName,
+        logValidationFailure,
+      });
 
-      if (isStaff) {
-        await database.appointStaff(playerTeam, null, staffRole);
+      if (!sheetCheck.valid) return;
+
+      const releaseResult = await database.withTeamBudgetLock(playerTeam, async ({ setBudgetSyncPending }) => {
+        const [latestData, currentContract, latestTeamInfo, latestRestrictions] = await Promise.all([
+          getContractData(robloxData.id, playerTeam),
+          database.getContractedTeam(userId),
+          database.getTeamInfo(playerTeam),
+          database.getPlayerRestrictedActions(userId),
+        ]);
+        if (!latestData.player || !latestData.team
+          || !Number.isFinite(latestData.player.totalWage)
+          || latestData.player.totalWage < 0
+          || !Number.isFinite(latestData.team.budget)) {
+          throw new Error('Current player wage or team budget is unavailable; release was not committed.');
+        }
+        if (!isPlayerAssignedToTeam(latestData.player, playerTeam)) {
+          return { released: false, reason: 'SHEET_TEAM_MISMATCH' };
+        }
+        if (!currentContract || currentContract.teamName !== playerTeam) {
+          return { released: false, reason: 'CONTRACT_CHANGED' };
+        }
+
+        teamInfo = latestTeamInfo;
+        if (latestRestrictions?.includes('RELEASES')) {
+          return { released: false, reason: 'RESTRICTED' };
+        }
+        if (!canManageTeam(interaction.member, teamInfo)) {
+          return { released: false, reason: 'PERMISSION_CHANGED' };
+        }
+
+        const isManager = teamInfo?.manager === userId;
+        const isAssistant = teamInfo?.assistantManager === userId;
+        const isStaff = isManager || isAssistant;
+        const staffRole = isManager ? 'manager' : 'assistant';
+        const globalStaffRoleId = isManager ? constants.MANAGER_ROLE_ID : constants.ASSISTANT_MANAGER_ROLE_ID;
+        const playerWage = latestData.player.totalWage;
+        const teamBudget = latestData.team.budget;
+        const newBudget = teamBudget + playerWage;
+
+        await setBudgetSyncPending(true);
+        const release = await database.releasePlayer(userId);
+        if (release.deletedCount !== 1) {
+          await setBudgetSyncPending(false);
+          return { released: false, reason: 'CONTRACT_CHANGED' };
+        }
+        if (isStaff) {
+          const updatedInfo = await database.appointStaff(playerTeam, null, staffRole);
+          if (!updatedInfo) throw new Error('Staff position could not be cleared after release.');
+          teamInfo = updatedInfo;
+        }
+
+        const sheetWrite = await updatePlayerTeamInSheet(robloxData.id, 'F/A', playerTeam);
+        if (sheetWrite.success) await setBudgetSyncPending(false);
+
+        return {
+          released: true,
+          isStaff,
+          staffRole,
+          globalStaffRoleId,
+          teamBudget,
+          newBudget,
+          sheetWrite,
+        };
+      });
+
+      if (!releaseResult.released) {
+        const failureMessage = releaseResult.reason === 'RESTRICTED'
+          ? `❌ <@${userId}> is currently frozen from being released.`
+          : releaseResult.reason === 'PERMISSION_CHANGED'
+            ? `❌ You no longer have permission to release players from ${formattedTeamName}.`
+            : releaseResult.reason === 'SHEET_TEAM_MISMATCH'
+              ? `❌ ${displayName} is not listed under ${formattedTeamName} in the Playersheet. No release or budget change was made. Contact staff to reconcile the records.`
+            : '⚠️ This player’s contract changed while the release was processing. Refresh and try again.';
+        return interaction.editReply({
+          content: failureMessage,
+          flags: MessageFlags.Ephemeral,
+        });
       }
-      await database.releasePlayer(userId);
+
+      const {
+        isStaff,
+        staffRole,
+        globalStaffRoleId,
+        teamBudget,
+        newBudget,
+        sheetWrite,
+      } = releaseResult;
+      const staffRoleName = staffRole === 'manager' ? 'Manager' : 'Assistant Manager';
+      if (!sheetWrite.success) {
+        await logCommandResult(interaction, {
+          type: 'error',
+          title: 'Release Completed With Spreadsheet Sync Failure',
+          command: 'release',
+          details: [
+            { label: 'Player', value: `**${displayName}** (\`${userId}\`)` },
+            { label: 'Team', value: formattedTeamName },
+            { label: 'Team Budget', value: formatBudgetChange(teamBudget, newBudget, false) },
+          ],
+          result: 'MongoDB recorded the release, but the Playersheet update failed. The team budget is locked pending staff reconciliation.',
+          terminalResult: `Release recorded for ${userId}; Sheets sync failed for ${playerTeam}.`,
+        });
+      }
       await logCommandResult(interaction, {
         command: 'release',
         title: isStaff ? 'Staff Member Released' : 'Player Released',
         details: [
           { label: 'Player', value: `**${displayName}** (\`${userId}\`)`, terminalValue: `${displayName} (${userId})` },
           { label: 'Team', value: `**${builderHelpers.getFormattedTeamName(playerTeam)}**`, terminalValue: playerTeam },
+          { label: 'Team Budget', value: formatBudgetChange(teamBudget, newBudget, sheetWrite.success), terminalValue: formatBudgetChange(teamBudget, newBudget, sheetWrite.success) },
           ...(isStaff ? [{ label: 'Staff Position Cleared', value: `\`${staffRoleName}\``, terminalValue: staffRoleName }] : []),
         ],
         result: isStaff
@@ -114,10 +242,15 @@ module.exports = {
           : `The player was released from **${builderHelpers.getFormattedTeamName(playerTeam)}**.`,
       });
 
+      const releasedText = `✅ **${displayName}** has been released from ${formattedTeamName}`
+      const remainingBudget = sheetWrite.success
+        ? `The team budget has been updated from ${formatCurrency(teamBudget)} to ${formatCurrency(newBudget)}.`
+        : 'The release was saved, but the spreadsheet budget was not updated. Staff have been notified.';
+
       await interaction.editReply({
         content: isStaff
-          ? `✅ **${displayName}** has been released from ${formattedTeamName} and their **${staffRoleName}** position has been cleared.`
-          : `✅ **${displayName}** has been released from ${formattedTeamName}.`,
+          ? `${releasedText} and their **${staffRoleName}** position has been cleared. ${remainingBudget}`
+          : `${releasedText}. ${remainingBudget}`,
         flags: MessageFlags.Ephemeral
       });
 
@@ -188,6 +321,13 @@ module.exports = {
                   name: 'Team Capacity',
                   value: `**${teamCapacity}**`,
                 },
+                {
+                  name: 'Team Budget',
+                  value: formatBudgetChange(teamBudget, newBudget, sheetWrite.success),
+                },
+                ...(!sheetWrite.success
+                  ? [{ name: 'Spreadsheet Sync', value: 'Pending staff reconciliation.' }]
+                  : []),
               ]);
 
             const mentions = [

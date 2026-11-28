@@ -1,9 +1,18 @@
 const { ActionRowBuilder, ButtonBuilder, EmbedBuilder, MessageFlags } = require('discord.js');
 const constants = require('../config/constants');
 const { buildPSLEmbed } = require('../utils/embed-helpers');
+const {
+  validateSheetContract,
+  getContractData,
+  updatePlayerTeamInSheet,
+  formatCurrency,
+  formatBudgetChange,
+  isPlayerAssignedToTeam,
+} = require('../utils/spreadsheet-helpers');
+const { getRobloxUserProfile } = require('../utils/roblox-helpers');
 const { safeFetchMember, safeRoleRemove } = require('../utils/discord-helpers');
 const { logError } = require('../utils/error-handler');
-const { logCommandResult } = require('../utils/log-helpers');
+const { logCommandResult, logValidationFailure } = require('../utils/log-helpers');
 
 const DECISION_ROLE_IDS = [
   constants.SENIOR_MODERATOR_ROLE_ID,
@@ -12,6 +21,12 @@ const DECISION_ROLE_IDS = [
   constants.OVERSEER_ROLE_ID,
   constants.CHAIRMAN_ROLE_ID
 ];
+
+function markStateUncertain(message) {
+  const error = new Error(message);
+  error.stateMayHaveChanged = true;
+  return error;
+}
 
 function parseDemandButton(customId) {
   const match = /^demand_(accept|reject)_(\d+)_(.+)$/.exec(customId);
@@ -121,7 +136,7 @@ function createDemandAcceptanceHandler(dependencies) {
     return { teamInfo, activeContract, demandsUsed };
   }
 
-  async function postAcceptedDemand(client, player, member, teamName, demandsUsed, handlerDisplayName) {
+  async function postAcceptedDemand(client, player, member, teamName, demandsUsed, handlerDisplayName, budgetBefore, budgetAfter, sheetSynced) {
     const demandChannel = await client.channels.fetch(constants.DEMANDS_CHANNEL_ID).catch(() => null);
     if (!demandChannel?.isTextBased?.()) return false;
 
@@ -143,6 +158,13 @@ function createDemandAcceptanceHandler(dependencies) {
           value: `**${teamCapacity}**`,
         },
         {
+          name: 'Team Budget',
+          value: formatBudgetChange(budgetBefore, budgetAfter, sheetSynced),
+        },
+        ...(!sheetSynced
+          ? [{ name: 'Spreadsheet Sync', value: 'Pending staff reconciliation.' }]
+          : []),
+        {
           name: 'Demands Used',
           value: `**${demandsUsed}/${constants.MAX_DEMANDS_PER_PLAYER}**`,
         },
@@ -161,16 +183,124 @@ function createDemandAcceptanceHandler(dependencies) {
     return true;
   }
 
-  async function processAccepted(interaction, client, playerId, teamName, teamInfo, player, handlerDisplayName) {
+  async function processAccepted(interaction, client, playerId, teamName, player, handlerDisplayName) {
     const member = await safeFetchMember(interaction.guild, playerId);
     if (!member) throw new Error('Demandee could not be found in the guild.');
 
-    const roleRemoved = await safeRoleRemove(member, teamInfo.roleId);
-    if (!roleRemoved) throw new Error('Could not remove the team role from the demandee.');
+    const robloxData = await getRobloxUserProfile(member.displayName);
+    const sheetCheck = await validateSheetContract({
+      interaction,
+      command: 'demand-review',
+      playerRobloxId: robloxData?.id,
+      playerDisplayName: member.displayName,
+      userId: playerId,
+      teamName,
+      formattedTeamName: `**${builderHelpers.getFormattedTeamName(teamName)}**`,
+      logValidationFailure,
+    });
 
-    await database.releasePlayer(playerId);
-    const updatedHistory = await database.acceptPendingDemand(playerId, teamName);
-    if (!updatedHistory) throw new Error('Pending demand could not be completed.');
+    if (!sheetCheck.valid) return false;
+
+    const acceptance = await database.withTeamBudgetLock(teamName, async ({ setBudgetSyncPending }) => {
+      const [latestData, currentContract, latestTeamInfo, latestDemandsUsed] = await Promise.all([
+        getContractData(robloxData.id, teamName),
+        database.getContractedTeam(playerId),
+        database.getTeamInfo(teamName),
+        database.getPlayerDemandsCount(playerId),
+      ]);
+      if (!latestData.player || !latestData.team
+        || !Number.isFinite(latestData.player.totalWage)
+        || latestData.player.totalWage < 0
+        || !Number.isFinite(latestData.team.budget)) {
+        throw new Error('Current player wage or team budget is unavailable; demand acceptance was not committed.');
+      }
+      if (!currentContract || currentContract.teamName !== teamName) {
+        return { accepted: false };
+      }
+      if (!isPlayerAssignedToTeam(latestData.player, teamName)) {
+        return { accepted: false, reason: 'SHEET_TEAM_MISMATCH' };
+      }
+      if (!latestTeamInfo
+        || latestTeamInfo.manager === playerId
+        || latestTeamInfo.assistantManager === playerId
+        || latestDemandsUsed >= constants.MAX_DEMANDS_PER_PLAYER) {
+        return { accepted: false };
+      }
+
+      const playerWage = latestData.player.totalWage;
+      const budgetBefore = latestData.team.budget;
+      const budgetAfter = budgetBefore + playerWage;
+      await setBudgetSyncPending(true);
+
+      let release;
+      try {
+        release = await database.releasePlayer(playerId);
+      } catch {
+        throw markStateUncertain('MongoDB release status is uncertain; staff reconciliation is required.');
+      }
+      if (release.deletedCount !== 1) {
+        await setBudgetSyncPending(false);
+        return { accepted: false };
+      }
+
+      let updatedHistory;
+      try {
+        updatedHistory = await database.acceptPendingDemand(playerId, teamName);
+      } catch {
+        throw markStateUncertain('Demand history update status is uncertain; staff reconciliation is required.');
+      }
+      if (!updatedHistory) {
+        try {
+          const restoredContract = await database.contractPlayer(playerId, teamName, false);
+          if (!restoredContract) {
+            throw markStateUncertain('Pending demand could not be completed and the player contract could not be restored.');
+          }
+        } catch {
+          throw markStateUncertain('Pending demand could not be completed and the player contract could not be restored.');
+        }
+        await setBudgetSyncPending(false);
+        return { accepted: false };
+      }
+
+      const sheetWrite = await updatePlayerTeamInSheet(robloxData.id, 'F/A', teamName);
+      if (sheetWrite.success) await setBudgetSyncPending(false);
+
+      return {
+        accepted: true,
+        updatedHistory,
+        latestTeamInfo,
+        budgetBefore,
+        budgetAfter,
+        sheetWrite,
+      };
+    });
+
+    if (!acceptance.accepted) {
+      if (acceptance.reason === 'SHEET_TEAM_MISMATCH') {
+        await logValidationFailure(interaction, {
+          title: 'Demand Rejected: Playersheet Team Mismatch',
+          command: 'demand-review',
+          details: [
+            { label: 'Player', value: `**${member.displayName}** (\`${playerId}\`)` },
+            { label: 'Team', value: `**${builderHelpers.getFormattedTeamName(teamName)}**` },
+          ],
+          result: 'The player is not listed under this team in the Playersheet; no release or budget change was made.',
+        });
+        return { accepted: false, reason: 'SHEET_TEAM_MISMATCH' };
+      }
+      return false;
+    }
+
+    const {
+      updatedHistory,
+      latestTeamInfo,
+      budgetBefore,
+      budgetAfter,
+      sheetWrite,
+    } = acceptance;
+    const roleRemoved = latestTeamInfo?.roleId
+      ? await safeRoleRemove(member, latestTeamInfo.roleId)
+      : false;
 
     await logCommandResult(interaction, {
       command: 'demand-review',
@@ -179,12 +309,29 @@ function createDemandAcceptanceHandler(dependencies) {
       details: [
         { label: 'Player', value: `**${member.displayName}** (\`${playerId}\`)`, terminalValue: `${member.displayName} (${playerId})` },
         { label: 'Team', value: `**${builderHelpers.getFormattedTeamName(teamName)}**`, terminalValue: teamName },
+        { label: 'Team Budget', value: formatBudgetChange(budgetBefore, budgetAfter, sheetWrite.success), terminalValue: formatBudgetChange(budgetBefore, budgetAfter, sheetWrite.success) },
         { label: 'Decision', value: 'Accepted', terminalValue: 'Accepted' },
         { label: 'Demands Used', value: `${updatedHistory.demandsUsed}/${constants.MAX_DEMANDS_PER_PLAYER}`, terminalValue: `${updatedHistory.demandsUsed}/${constants.MAX_DEMANDS_PER_PLAYER}` },
       ],
       result: `The demand request was accepted by **${handlerDisplayName}**. The player was released from **${builderHelpers.getFormattedTeamName(teamName)}**.`,
       terminalResult: `Demand accepted for ${member.displayName} (${playerId}) from ${teamName}.`,
     });
+
+    if (!sheetWrite.success) {
+      await logCommandResult(interaction, {
+        type: 'error',
+        title: 'Demand Accepted With Spreadsheet Sync Failure',
+        command: 'demand-review',
+        commandLabel: 'Demand review buttons',
+        details: [
+          { label: 'Player', value: `**${member.displayName}** (\`${playerId}\`)` },
+          { label: 'Team', value: `**${builderHelpers.getFormattedTeamName(teamName)}**` },
+          { label: 'Team Budget', value: formatBudgetChange(budgetBefore, budgetAfter, false) },
+        ],
+        result: 'MongoDB recorded the release, but the Playersheet update failed. The team budget is locked pending staff reconciliation.',
+        terminalResult: `Demand release recorded for ${playerId}; Sheets sync failed for ${teamName}.`,
+      });
+    }
 
     const formattedTeamName = `**${builderHelpers.getFormattedTeamName(teamName)}**`;
     const acceptanceEmbed = buildPSLEmbed(client, constants.SUCCESS_COLOR)
@@ -193,7 +340,13 @@ function createDemandAcceptanceHandler(dependencies) {
         `Your demand request for ${formattedTeamName} was accepted. ` +
         'You have been released from your contract and are now a free agent.'
       )
-      .addFields({ name: 'Staff Responsible', value: handlerDisplayName });
+      .addFields(
+        { name: 'Staff Responsible', value: handlerDisplayName },
+        { name: 'Team Budget', value: formatBudgetChange(budgetBefore, budgetAfter, sheetWrite.success) },
+        ...(!sheetWrite.success
+          ? [{ name: 'Spreadsheet Sync', value: 'Pending staff reconciliation.' }]
+          : []),
+      );
 
     const dmSent = await sendPlayerDM(client, playerId, acceptanceEmbed);
     await interaction.editReply({
@@ -202,19 +355,38 @@ function createDemandAcceptanceHandler(dependencies) {
     }).catch(console.warn);
 
     const requestUpdated = await updateDemandRequest(interaction, 'Accepted', handlerDisplayName);
-    const announcementPosted = await postAcceptedDemand(
-      client,
-      player,
-      member,
-      teamName,
-      updatedHistory.demandsUsed,
-      handlerDisplayName
-    );
-    await updateTeamsRoster(client);
+    let announcementPosted = false;
+    try {
+      announcementPosted = await postAcceptedDemand(
+        client,
+        player,
+        member,
+        teamName,
+        updatedHistory.demandsUsed,
+        handlerDisplayName,
+        budgetBefore,
+        budgetAfter,
+        sheetWrite.success
+      );
+    } catch (error) {
+      await logError(error, client, { playerId, teamName, action: 'POST_ACCEPTED_DEMAND' });
+    }
+
+    let rosterUpdated = true;
+    try {
+      await updateTeamsRoster(client);
+    } catch (error) {
+      rosterUpdated = false;
+      await logError(error, client, { playerId, teamName, action: 'UPDATE_TEAMS_ROSTER_AFTER_DEMAND' });
+    }
+
     const followUpIssues = [];
     if (!dmSent) followUpIssues.push('The player notification could not be delivered.');
     if (!requestUpdated) followUpIssues.push('The demand review message could not be updated.');
     if (!announcementPosted) followUpIssues.push('The public demand announcement channel was unavailable.');
+    if (!roleRemoved) followUpIssues.push('The player’s team role could not be removed.');
+    if (!sheetWrite.success) followUpIssues.push('The Playersheet update failed; staff reconciliation is required.');
+    if (!rosterUpdated) followUpIssues.push('The public roster could not be refreshed.');
     if (followUpIssues.length) {
       await logCommandResult(interaction, {
         type: 'error',
@@ -230,6 +402,7 @@ function createDemandAcceptanceHandler(dependencies) {
         terminalResult: `Demand accepted for ${teamName}; follow-up issues: ${followUpIssues.join('; ')}.`,
       });
     }
+    return true;
   }
 
   async function processRejected(interaction, client, playerId, teamName, player, handlerDisplayName) {
@@ -374,40 +547,62 @@ function createDemandAcceptanceHandler(dependencies) {
       const player = await client.users.fetch(playerId);
       playerDisplayName = player.displayName || player.username;
       if (action === 'accept') {
-        await processAccepted(
+        const accepted = await processAccepted(
           interaction,
           client,
           playerId,
           teamName,
-          validation.teamInfo,
           player,
           handlerDisplayName
         );
+        if (accepted?.reason === 'SHEET_TEAM_MISMATCH') {
+          const restoredHistory = await database.restorePendingDemand(playerId, teamName);
+          if (!restoredHistory) {
+            throw new Error('Pending demand could not be restored after Playersheet team mismatch.');
+          }
+          await interaction.editReply({
+            content: `❌ You are not listed under **${builderHelpers.getFormattedTeamName(teamName)}** in the Playersheet. No release or budget change was made. Contact staff to reconcile the records.`,
+            components: buildButtonRows(originalComponents, false),
+          }).catch(console.warn);
+          return true;
+        }
+        if (accepted === false) {
+          const restoredHistory = await database.restorePendingDemand(playerId, teamName);
+          if (!restoredHistory) {
+            throw new Error('Pending demand could not be restored after spreadsheet validation failed.');
+          }
+          await interaction.editReply({
+            components: buildButtonRows(originalComponents, false),
+          }).catch(console.warn);
+        }
       } else {
         await processRejected(interaction, client, playerId, teamName, player, handlerDisplayName);
       }
     } catch (error) {
       let restoreError;
-      try {
-        await database.restorePendingDemand(playerId, teamName);
-      } catch (error) {
-        restoreError = error;
+      if (!error.stateMayHaveChanged) {
+        try {
+          await database.restorePendingDemand(playerId, teamName);
+        } catch (recoveryError) {
+          restoreError = recoveryError;
+        }
       }
+      const reconciliationRequired = Boolean(restoreError || error.stateMayHaveChanged);
       await logCommandResult(interaction, {
         type: 'error',
         commandLabel: 'Demand review buttons',
-        title: restoreError ? 'Demand Processing and Recovery Failed' : 'Demand Processing Failed',
+        title: reconciliationRequired ? 'Demand Processing Requires Reconciliation' : 'Demand Processing Failed',
         command: 'demand-review',
         details: [
           { label: 'Player', value: `**${playerDisplayName}** (\`${playerId}\`)`, terminalValue: `${playerDisplayName} (${playerId})` },
           { label: 'Team', value: `**${builderHelpers.getFormattedTeamName(teamName)}**`, terminalValue: teamName },
           { label: 'Attempted Decision', value: action === 'accept' ? 'Accept' : 'Reject', terminalValue: action },
         ],
-        result: restoreError
-          ? 'Demand processing failed and the pending request could not be restored. The player/team state may already have changed; manual review is required.'
+        result: reconciliationRequired
+          ? 'Demand processing failed and the player/team state may have changed. The request remains locked for staff reconciliation.'
           : 'Demand processing failed. The player/team state may already have changed; verify it before retrying.',
-        terminalResult: restoreError
-          ? 'Demand processing and pending-state restoration both failed.'
+        terminalResult: reconciliationRequired
+          ? 'Demand processing requires staff reconciliation before another decision.'
           : 'Demand processing failed; verify resulting state before retrying.',
         error: restoreError || error,
       });
@@ -418,8 +613,12 @@ function createDemandAcceptanceHandler(dependencies) {
         context: 'DEMAND_BUTTON_INTERACTION_ERROR',
       });
       await interaction.editReply({
-        content: '❌ An error occurred processing this demand. The request remains available for review.',
-        components: buildButtonRows(originalComponents, false),
+        content: reconciliationRequired
+          ? '❌ An error occurred processing this demand. Staff must reconcile the player and spreadsheet state before retrying.'
+          : '❌ An error occurred processing this demand. The request remains available for review.',
+        components: reconciliationRequired
+          ? buildButtonRows(originalComponents, true)
+          : buildButtonRows(originalComponents, false),
       }).catch(console.warn);
     } finally {
       clearPlayerOperation(playerId);

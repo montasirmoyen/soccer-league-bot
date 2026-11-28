@@ -25,4 +25,13 @@ CLIENT_ID=<discord-app/client-id>
 MONGODB_URI=<clusters-connection-uri>
 ROBLOX_COOKIE=<alt-account-cookie>
 ROVER_API_KEY=<rover-api-key>
+SPREADSHEET_ID=<google-spreadsheet-id>
+GOOGLE_CREDENTIALS=<service-account-json>
 ```
+
+#### Google Sheets setup:
+- Enable the Google Sheets API in the Google Cloud project used by the service account.
+- Share the spreadsheet with the service account's `client_email`; grant Editor access because the bot updates player data.
+- Set `SPREADSHEET_ID` to the ID in the spreadsheet URL.
+- Set `GOOGLE_CREDENTIALS` to the service account key JSON. For a single-line `.env` value, encode newlines in `private_key` as `\n`.
+- Budget-changing operations are serialized per team. If a MongoDB or Sheets step leaves synchronization uncertain, the team is marked `budgetSyncPending` and further budget-changing operations are blocked until staff reconciles the Playersheet team assignment and clears that flag.

@@ -55,7 +55,11 @@ module.exports = {
 
     async execute(interaction) {
         const action = interaction.options.getSubcommand();
-        const staffMember = interaction.options.getMember('staff');
+        const staffUser = interaction.options.getUser('staff');
+        const staffMember = interaction.options.getMember('staff')
+            || (staffUser && interaction.guild
+                ? await interaction.guild.members.fetch(staffUser.id).catch(() => null)
+                : null);
         let displayName;
 
         try {

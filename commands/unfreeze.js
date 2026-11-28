@@ -25,8 +25,21 @@ module.exports = {
     async execute(interaction) {
         if (!await requireLeagueAdmin(interaction)) return;
 
-        const player = interaction.options.getMember('player');
-        if (player.user.bot) {
+        const playerUser = interaction.options.getUser('player');
+        if (!playerUser) {
+            return interaction.editReply({ content: '❌ Could not resolve the selected player.', flags: MessageFlags.Ephemeral });
+        }
+
+        const player = interaction.options.getMember('player')
+            || await interaction.guild.members.fetch(playerUser.id).catch(() => null);
+        if (!player) {
+            return interaction.editReply({
+                content: `❌ <@${playerUser.id}> is not currently a member of this server.`,
+                flags: MessageFlags.Ephemeral,
+            });
+        }
+
+        if (playerUser.bot) {
             console.log(`⚠️ [VALIDATION] /unfreeze target ${player.displayName} (${player.id}) is a bot; command terminated.`);
             return interaction.editReply({
                 content: '❌ You cannot unfreeze a bot.',
@@ -35,8 +48,8 @@ module.exports = {
         }
 
         const from = interaction.options.getString('from');
-        const userId = player.id;
-        const displayName = player.displayName || player.username;
+        const userId = playerUser.id;
+        const displayName = player.displayName || playerUser.globalName || playerUser.username;
 
         try {
             const restrictedActions = await database.getPlayerRestrictedActions(userId);

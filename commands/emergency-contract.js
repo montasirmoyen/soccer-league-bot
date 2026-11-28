@@ -32,11 +32,21 @@ module.exports = {
 
     const issuer = interaction.user;
     const issuerDisplayName = issuer.displayName || issuer.username;
-    const targetPlayer = interaction.options.getMember('player');
-    const displayName = targetPlayer.displayName;
-    const userId = targetPlayer.id;
+    const targetPlayer = interaction.options.getUser('player');
+    if (!targetPlayer) {
+      return interaction.editReply({ content: '❌ Could not resolve the selected player.', flags: MessageFlags.Ephemeral });
+    }
 
-    if (targetPlayer.user.bot) {
+    const userId = targetPlayer.id;
+    const targetMember = interaction.options.getMember('player')
+      || await interaction.guild.members.fetch(userId).catch(() => null);
+    if (!targetMember) {
+      return interaction.editReply({ content: `❌ <@${userId}> is not currently a member of this server.`, flags: MessageFlags.Ephemeral });
+    }
+
+    const displayName = targetMember.displayName || targetPlayer.globalName || targetPlayer.username;
+
+    if (targetPlayer.bot) {
       console.log(`⚠️ [VALIDATION] /emergency-contract target ${displayName} (${userId}) is a bot; command terminated.`);
       return interaction.editReply({ content: '❌ You cannot send a contract to a bot.', flags: MessageFlags.Ephemeral });
     }

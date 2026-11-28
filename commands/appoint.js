@@ -3,8 +3,17 @@ const database = require('../db/database');
 const constants = require('../config/constants');
 const builderHelpers = require('../utils/builder-helpers');
 const { buildPSLEmbed } = require('../utils/embed-helpers');
+const {
+  validateSheetContract,
+  getContractData,
+  updatePlayerTeamInSheet,
+  formatCurrency,
+  formatBudgetChange,
+  isPlayerAssignedToTeam,
+} = require('../utils/spreadsheet-helpers');
 const { safeRoleAdd, safeRoleRemove, safeFetchMember } = require('../utils/discord-helpers');
-const { canManageTeam, isLeagueAdmin, isTeamManager, requireOfficialGuild, isRegistered } = require('../utils/validations');
+const { canManageTeam, isLeagueAdmin, requireOfficialGuild, isRegistered } = require('../utils/validations');
+const { getRobloxUserProfile } = require('../utils/roblox-helpers');
 const { updateTeamsRoster } = require('../utils/roster-updater');
 const { logCommandResult, logValidationFailure } = require('../utils/log-helpers');
 
@@ -41,7 +50,18 @@ module.exports = {
 
     const selectedTeam = interaction.options.getString('team');
     const selectedRole = interaction.options.getString('role');
-    const appointee = interaction.options.getMember('appointee');
+    const appointeeUser = interaction.options.getUser('appointee');
+    const appointee = appointeeUser
+      ? interaction.options.getMember('appointee')
+      || await interaction.guild.members.fetch(appointeeUser.id).catch(() => null)
+      : null;
+    if (appointeeUser && !appointee) {
+      return interaction.editReply({
+        content: `❌ <@${appointeeUser.id}> is not currently a member of this server.`,
+        flags: MessageFlags.Ephemeral,
+      });
+    }
+
     let displayName;
     let appointeeId;
     const auditTarget = appointee
@@ -352,9 +372,157 @@ module.exports = {
         });
       }
 
-      await database.appointStaff(selectedTeam, appointeeId, selectedRole);
-      if (!existingContract || existingContract.teamName !== selectedTeam) {
-        await database.contractPlayer(appointeeId, selectedTeam, false);
+      let appointmentResult;
+      if (existingContract?.teamName === selectedTeam) {
+        const updatedTeam = await database.appointStaff(selectedTeam, appointeeId, selectedRole);
+        if (!updatedTeam) throw new Error(`Could not appoint ${appointeeId} to ${selectedTeam}.`);
+        appointmentResult = { success: true, newlyContracted: false };
+      } else {
+        const robloxData = await getRobloxUserProfile(displayName);
+        const sheetCheck = await validateSheetContract({
+          interaction,
+          command: 'appoint',
+          playerRobloxId: robloxData?.id,
+          playerDisplayName: displayName,
+          userId: appointeeId,
+          teamName: selectedTeam,
+          formattedTeamName: builderHelpers.getFormattedTeamName(selectedTeam),
+          logValidationFailure,
+        });
+
+        if (!sheetCheck.valid) return;
+
+        appointmentResult = await database.withTeamBudgetLock(selectedTeam, async ({ setBudgetSyncPending }) => {
+          const [latestData, currentContract, squadSize, latestTeamInfo] = await Promise.all([
+            getContractData(robloxData.id, selectedTeam),
+            database.getContractedTeam(appointeeId),
+            database.getPlayersByTeam(selectedTeam),
+            database.getTeamInfo(selectedTeam),
+          ]);
+
+          const latestStaffId = selectedRole === 'manager'
+            ? latestTeamInfo?.manager
+            : latestTeamInfo?.assistantManager;
+          if (latestStaffId) {
+            return { success: false, reason: 'POSITION_OCCUPIED', currentStaffId: latestStaffId };
+          }
+
+          if (currentContract) {
+            if (currentContract.teamName !== selectedTeam) {
+              return { success: false, reason: 'PLAYER_ELSEWHERE', currentContract };
+            }
+
+            const updatedTeam = await database.appointStaff(selectedTeam, appointeeId, selectedRole);
+            if (!updatedTeam) throw new Error(`Could not appoint ${appointeeId} to ${selectedTeam}.`);
+            return { success: true, newlyContracted: false };
+          }
+
+          const player = latestData.player;
+          const team = latestData.team;
+          if (!player || !Number.isFinite(player.totalWage) || player.totalWage < 0
+            || !team || !Number.isFinite(team.budget)) {
+            throw new Error('Current player wage or team budget is unavailable; appointment was not committed.');
+          }
+
+          const isFreeAgent = String(player.currentTeam || '').trim().toUpperCase() === 'F/A';
+          const isAlreadyOnTeam = isPlayerAssignedToTeam(player, selectedTeam);
+          if (!isFreeAgent && !isAlreadyOnTeam) {
+            return { success: false, reason: 'SHEET_TEAM_MISMATCH', sheetTeam: player.currentTeam };
+          }
+          if (squadSize.length >= constants.MAX_ROSTER_SIZE) {
+            return { success: false, reason: 'ROSTER_FULL' };
+          }
+
+          const playerWage = player.totalWage;
+          const budgetBefore = team.budget;
+          if (isFreeAgent && playerWage > budgetBefore) {
+            return { success: false, reason: 'INSUFFICIENT_BUDGET', playerWage, budgetBefore };
+          }
+
+          await setBudgetSyncPending(true);
+          await database.contractPlayer(appointeeId, selectedTeam, false);
+          const updatedTeam = await database.appointStaff(selectedTeam, appointeeId, selectedRole);
+          if (!updatedTeam) throw new Error(`Could not appoint ${appointeeId} to ${selectedTeam}.`);
+
+          const sheetWrite = isFreeAgent
+            ? await updatePlayerTeamInSheet(robloxData.id, selectedTeam, 'F/A')
+            : { success: true, skipped: true };
+          if (sheetWrite.success) await setBudgetSyncPending(false);
+
+          return {
+            success: true,
+            newlyContracted: true,
+            sheetWrite,
+            budgetBefore,
+            budgetAfter: isFreeAgent ? budgetBefore - playerWage : budgetBefore,
+          };
+        });
+
+        if (!appointmentResult.success) {
+          const failureDetails = [
+            { label: 'Team', value: `**${formattedTeamName}**` },
+            { label: 'Position', value: `\`${roleName}\`` },
+            { label: 'Target', value: `**${displayName}** (\`${appointeeId}\`)` },
+          ];
+          let message;
+          let result;
+          if (appointmentResult.reason === 'INSUFFICIENT_BUDGET') {
+            message = `❌ **${formattedTeamName}** does not have enough budget to sign this player (wage: **${formatCurrency(appointmentResult.playerWage)}**, budget: **${formatCurrency(appointmentResult.budgetBefore)}**).`;
+            result = 'The selected team does not have enough budget to sign the appointee; no appointment change was made.';
+            failureDetails.push(
+              { label: 'Required Wage', value: formatCurrency(appointmentResult.playerWage) },
+              { label: 'Available Budget', value: formatCurrency(appointmentResult.budgetBefore) },
+            );
+          } else if (appointmentResult.reason === 'ROSTER_FULL') {
+            message = `❌ **${formattedTeamName}** has reached its roster limit.`;
+            result = 'The selected team roster is full; no appointment change was made.';
+          } else if (appointmentResult.reason === 'SHEET_TEAM_MISMATCH') {
+            message = `❌ The Playersheet lists <@${appointeeId}> with **${appointmentResult.sheetTeam}**, so they cannot be appointed to **${formattedTeamName}**. Please contact staff to reconcile the records.`;
+            result = `The Playersheet lists the appointee with ${appointmentResult.sheetTeam}; no appointment change was made.`;
+          } else if (appointmentResult.reason === 'POSITION_OCCUPIED') {
+            message = `❌ <@${appointmentResult.currentStaffId}> was appointed to this position before the change could be completed.`;
+            result = `The ${roleName} position was occupied by ${appointmentResult.currentStaffId} before the appointment could be committed.`;
+            failureDetails.push({
+              label: 'Current Occupant',
+              value: `<@${appointmentResult.currentStaffId}> (\`${appointmentResult.currentStaffId}\`)`,
+            });
+          } else {
+            message = `❌ <@${appointeeId}> is already contracted to **${builderHelpers.getFormattedTeamName(appointmentResult.currentContract.teamName)}**.`;
+            result = `The appointee became contracted to ${appointmentResult.currentContract.teamName} before the appointment could be committed.`;
+          }
+
+          await logValidationFailure(interaction, {
+            title: 'Staff Appointment Validation Failed',
+            command: 'appoint',
+            details: failureDetails,
+            result,
+          });
+          return interaction.editReply({ content: message, flags: MessageFlags.Ephemeral });
+        }
+      }
+
+      const sheetWriteFailed = appointmentResult.sheetWrite?.success === false;
+      const budgetChange = appointmentResult.sheetWrite && !appointmentResult.sheetWrite.skipped
+        ? formatBudgetChange(
+          appointmentResult.budgetBefore,
+          appointmentResult.budgetAfter,
+          appointmentResult.sheetWrite.success,
+        )
+        : null;
+      if (sheetWriteFailed) {
+        await logCommandResult(interaction, {
+          type: 'error',
+          title: 'Staff Appointment Completed With Spreadsheet Sync Failure',
+          command: 'appoint',
+          details: [
+            { label: 'Team', value: `**${formattedTeamName}**`, terminalValue: selectedTeam },
+            { label: 'Position', value: roleName, terminalValue: roleName },
+            { label: 'Appointee', value: `**${displayName}** (\`${appointeeId}\`)`, terminalValue: `${displayName} (${appointeeId})` },
+            { label: 'Team Budget', value: budgetChange },
+          ],
+          result: 'MongoDB recorded the appointment and contract, but the Playersheet update failed. The team budget is locked pending staff reconciliation.',
+          terminalResult: `Appointment and contract recorded for ${appointeeId}; Sheets sync failed for ${selectedTeam}.`,
+        });
       }
 
       await logCommandResult(interaction, {
@@ -364,6 +532,7 @@ module.exports = {
           { label: 'Team', value: `**${formattedTeamName}**`, terminalValue: selectedTeam },
           { label: 'Position', value: roleName, terminalValue: roleName },
           { label: 'Appointee', value: `**${displayName}** (\`${appointeeId}\`)`, terminalValue: `${displayName} (${appointeeId})` },
+          ...(budgetChange ? [{ label: 'Team Budget', value: budgetChange, terminalValue: budgetChange }] : []),
           ...(currentStaffId ? [{
             label: 'Replaced Staff',
             value: `**${currentStaffDisplayName}** (\`${currentStaffId}\`)`,
@@ -375,7 +544,9 @@ module.exports = {
       });
 
       await interaction.editReply({
-        content: `✅ <@${appointeeId}> has been appointed as **${roleName}** for **${formattedTeamName}**.`,
+        content: sheetWriteFailed
+          ? `✅ <@${appointeeId}> has been appointed as **${roleName}** and added to **${formattedTeamName}**. ⚠️ The Playersheet update failed; staff have been notified and must reconcile it.`
+          : `✅ <@${appointeeId}> has been appointed as **${roleName}** for **${formattedTeamName}**${appointmentResult.newlyContracted ? ' and added to the roster' : ''}.${budgetChange ? ` Team budget: **${budgetChange}**.` : ''}`,
         flags: MessageFlags.Ephemeral
       });
 
@@ -430,6 +601,9 @@ module.exports = {
                   name: 'Team Capacity',
                   value: teamCapacity,
                 },
+                ...(appointmentResult.sheetWrite && !appointmentResult.sheetWrite.skipped
+                  ? [{ name: 'Team Budget', value: budgetChange }]
+                  : []),
               );
 
             const mentions = `<@${appointeeId}> <@&${teamInfo.roleId}>`;

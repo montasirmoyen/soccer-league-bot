@@ -95,8 +95,14 @@ async function logValidationFailure(interaction, {
     const terminalContext = terminalDetails
         .map(({ label, value }) => `${label}: ${value}`)
         .join(' | ');
+    const terminalMessage = `⚠️ [VALIDATION] ${commandLabel}${terminalContext ? ` | ${terminalContext}` : ''}: ${terminalResult || 'Validation failed; no changes were made.'}`;
 
-    console.log(`⚠️ [VALIDATION] ${commandLabel}${terminalContext ? ` | ${terminalContext}` : ''}: ${terminalResult || 'Validation failed; no changes were made.'}`);
+    if (!interaction?.user || !interaction.client) {
+        console.warn(terminalMessage);
+        return;
+    }
+
+    console.log(terminalMessage);
     await logAction('validation', {
         title,
         description: `*${result}*`,

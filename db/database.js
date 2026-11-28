@@ -7,6 +7,12 @@ const StaffRating = require('./models/staff-rating');
 const configTeams = require('../config/teams');
 const constants = require('../config/constants')
 const { logError } = require('../utils/error-handler');
+const { randomUUID } = require('crypto');
+
+const TEAM_BUDGET_LOCK_WAIT_MS = 15000;
+const TEAM_BUDGET_LOCK_LEASE_MS = 120000;
+
+const delay = (ms) => new Promise(resolve => setTimeout(resolve, ms));
 
 async function connectMongo() {
   await mongoose.connect(constants.MONGODB_URI);
@@ -57,6 +63,72 @@ module.exports = {
 
   getTeamInfo: (teamName) =>
     Team.findOne({ name: teamName.toUpperCase() }).exec(),
+
+  withTeamBudgetLock: async (teamName, operation, { allowPendingSync = false } = {}) => {
+    const normalizedTeamName = teamName.toUpperCase();
+    const lockToken = randomUUID();
+    const startedAt = Date.now();
+
+    while (Date.now() - startedAt < TEAM_BUDGET_LOCK_WAIT_MS) {
+      const now = new Date();
+      const lockedTeam = await Team.findOneAndUpdate(
+        {
+          name: normalizedTeamName,
+          ...(allowPendingSync ? {} : { budgetSyncPending: { $ne: true } }),
+          $or: [
+            { budgetLockExpiresAt: { $exists: false } },
+            { budgetLockExpiresAt: null },
+            { budgetLockExpiresAt: { $lte: now } },
+          ],
+        },
+        {
+          $set: {
+            budgetLockToken: lockToken,
+            budgetLockExpiresAt: new Date(now.getTime() + TEAM_BUDGET_LOCK_LEASE_MS),
+          },
+        },
+        { new: true },
+      ).exec();
+
+      if (lockedTeam) {
+        const setBudgetSyncPending = async (pending) => {
+          const result = await Team.updateOne(
+            { name: normalizedTeamName, budgetLockToken: lockToken },
+            { $set: { budgetSyncPending: pending } },
+          ).exec();
+          if (result.matchedCount !== 1) {
+            throw new Error(`Lost the budget lock for team ${normalizedTeamName}.`);
+          }
+        };
+
+        try {
+          return await operation({
+            team: lockedTeam,
+            setBudgetSyncPending,
+            wasBudgetSyncPending: lockedTeam.budgetSyncPending === true,
+          });
+        } finally {
+          await Team.updateOne(
+            { name: normalizedTeamName, budgetLockToken: lockToken },
+            { $set: { budgetLockToken: null, budgetLockExpiresAt: null } },
+          ).exec();
+        }
+      }
+
+      const team = await Team.findOne({ name: normalizedTeamName })
+        .select('budgetSyncPending')
+        .lean()
+        .exec();
+      if (!team) throw new Error(`Team ${normalizedTeamName} was not found.`);
+      if (team.budgetSyncPending && !allowPendingSync) {
+        throw new Error(`Team ${normalizedTeamName} has a pending spreadsheet sync that requires staff reconciliation.`);
+      }
+
+      await delay(250);
+    }
+
+    throw new Error(`Timed out waiting for the budget lock for team ${normalizedTeamName}.`);
+  },
 
   getTeamStaff: (teamName, roleType) =>
     Team.findOne({ name: teamName.toUpperCase() }, { [roleType]: 1 }).exec(),

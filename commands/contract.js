@@ -6,7 +6,9 @@ const database = require('../db/database');
 const constants = require('../config/constants');
 const builderHelpers = require('../utils/builder-helpers');
 const { canManageTeam, requireOfficialGuild, isRegistered } = require('../utils/validations');
+const { getRobloxUserProfile } = require('../utils/roblox-helpers');
 const { getTransferWindowContractState } = require('../utils/transfer-window-permissions');
+const { validateSheetContract, formatCurrency } = require('../utils/spreadsheet-helpers');
 const { buildContractOfferPayload, isDMDeliveryError } = require('../utils/contract-offer');
 const { logCommandResult, logValidationFailure } = require('../utils/log-helpers');
 
@@ -34,9 +36,25 @@ module.exports = {
     const issuer = interaction.user;
     const issuerDisplayName = issuer.displayName || issuer.username;
     const selectedTeam = interaction.options.getString('team');
-    const signee = interaction.options.getMember('signee');
+    const signee = interaction.options.getUser('signee');
+    if (!signee) {
+      return interaction.editReply({
+        content: '❌ Could not resolve the selected player.',
+        flags: MessageFlags.Ephemeral,
+      });
+    }
+
     const userId = signee.id;
-    const signeeDisplayName = signee.displayName || signee.user.username;
+    const targetMember = interaction.options.getMember('signee')
+      || await interaction.guild.members.fetch(userId).catch(() => null);
+    if (!targetMember) {
+      return interaction.editReply({
+        content: `❌ <@${userId}> is not currently a member of this server.`,
+        flags: MessageFlags.Ephemeral,
+      });
+    }
+
+    const signeeDisplayName = targetMember.displayName || signee.globalName || signee.username;
     let offerDelivered = false;
 
     const logContractValidationFailure = (title, result, terminalResult = result) => logValidationFailure(interaction, {
@@ -54,7 +72,7 @@ module.exports = {
       ],
     });
 
-    if (signee.user.bot) {
+    if (signee.bot) {
       console.log(`⚠️ [VALIDATION] /contract target ${signeeDisplayName} (${userId}) is a bot; command terminated.`);
 
       return interaction.editReply({
@@ -63,17 +81,7 @@ module.exports = {
       });
     }
 
-    const targetMember = await interaction.guild.members.fetch(userId ).catch(() => null);
-    if (!targetMember) {
-      await logContractValidationFailure('Target Not In Server', 'The selected user is no longer a member of this server; no contract offer was sent.');
-
-      return interaction.editReply({
-        content: `❌ <@${userId}> is not currently a member of this server.`,
-        flags: MessageFlags.Ephemeral,
-      });
-    }
-
-    if (!(await isRegistered(signee))) {
+    if (!(await isRegistered(targetMember))) {
       await logContractValidationFailure('Player Not Registered', 'The selected user is not registered; no contract offer was sent.');
 
       return interaction.editReply({
@@ -97,8 +105,8 @@ module.exports = {
         getTransferWindowContractState(selectedTeam),
         database.getLeagueState(),
         database.getTeamInfo(selectedTeam),
-        database.isUserStaffAnywhere(userId ),
-        database.getContractedTeam(userId ),
+        database.isUserStaffAnywhere(userId),
+        database.getContractedTeam(userId),
         database.getPlayersByTeam(selectedTeam),
       ]);
 
@@ -134,7 +142,7 @@ module.exports = {
         );
 
         return interaction.editReply({
-            content: `❌ <@${userId }> is management staff for **${builderHelpers.getFormattedTeamName(isStaffSomewhere.name)}** and cannot hold a player contract.`,
+          content: `❌ <@${userId}> is management staff for **${builderHelpers.getFormattedTeamName(isStaffSomewhere.name)}** and cannot hold a player contract.`,
           flags: MessageFlags.Ephemeral,
         });
       }
@@ -146,7 +154,7 @@ module.exports = {
         );
 
         return interaction.editReply({
-          content: `❌ <@${userId }> already has a contract with **${builderHelpers.getFormattedTeamName(activeContract.teamName)}**.`,
+          content: `❌ <@${userId}> already has a contract with **${builderHelpers.getFormattedTeamName(activeContract.teamName)}**.`,
           flags: MessageFlags.Ephemeral,
         });
       }
@@ -168,6 +176,31 @@ module.exports = {
         });
       }
 
+      const robloxData = await getRobloxUserProfile(signeeDisplayName);
+      const sheetCheck = await validateSheetContract({
+        interaction,
+        command: 'contract',
+        playerRobloxId: robloxData?.id,
+        playerDisplayName: signeeDisplayName,
+        userId,
+        teamName: selectedTeam,
+        formattedTeamName: builderHelpers.getFormattedTeamName(selectedTeam),
+        logValidationFailure,
+      });
+
+      if (!sheetCheck.valid) return;
+
+      const playerWage = sheetCheck.player.totalWage;
+      const teamBudget = sheetCheck.team.budget;
+
+      if (playerWage > teamBudget) {
+        await logContractValidationFailure('Insufficient Team Budget', 'The selected team does not have enough budget to offer a contract to this player; no offer was sent.');
+        return interaction.editReply({
+          content: `❌ **${builderHelpers.getFormattedTeamName(selectedTeam)}** does not have enough budget to offer a contract to this player (wage: **${formatCurrency(playerWage)}**, budget: **${formatCurrency(teamBudget)}**).`,
+          flags: MessageFlags.Ephemeral,
+        });
+      }
+
       const role = await builderHelpers.getTeamRole(interaction.client, selectedTeam);
       const embedColor = role?.color || constants.DEFAULT_EMBED_COLOR;
 
@@ -183,21 +216,21 @@ module.exports = {
         }));
       } catch (dmError) {
         if (isDMDeliveryError(dmError)) {
-        await logCommandResult(interaction, {
-          type: 'error',
+          await logCommandResult(interaction, {
+            type: 'error',
             title: 'Contract Offer Not Delivered',
-          command: 'contract',
-          details: [
-            { label: 'Team', value: `**${builderHelpers.getFormattedTeamName(selectedTeam)}**`, terminalValue: selectedTeam },
-            { label: 'Target', value: `**${signeeDisplayName}** (\`${userId}\`)`, terminalValue: `${signeeDisplayName} (${userId})` },
-          ],
-          result: 'The contract offer could not be delivered by DM. No offer was sent.',
-          terminalResult: 'Contract offer DM delivery failed.',
-          error: dmError,
-        });
+            command: 'contract',
+            details: [
+              { label: 'Team', value: `**${builderHelpers.getFormattedTeamName(selectedTeam)}**`, terminalValue: selectedTeam },
+              { label: 'Target', value: `**${signeeDisplayName}** (\`${userId}\`)`, terminalValue: `${signeeDisplayName} (${userId})` },
+            ],
+            result: 'The contract offer could not be delivered by DM. No offer was sent.',
+            terminalResult: 'Contract offer DM delivery failed.',
+            error: dmError,
+          });
 
           return interaction.editReply({
-            content: `❌ Unable to send a DM to <@${userId }>. They may have **DMs disabled** or **blocked the bot**. \nPlease ask them to enable DMs from server members and try again.\n 1. Right-click the server icon and select "**Privacy Settings**".\n 2. Ensure "**Allow DMs from other members**" is enabled.\n 3. Try running the command again.`,
+            content: `❌ Unable to send a DM to <@${userId}>. They may have **DMs disabled** or **blocked the bot**. \nPlease ask them to enable DMs from server members and try again.\n 1. Right-click the server icon and select "**Privacy Settings**".\n 2. Ensure "**Allow DMs from other members**" is enabled.\n 3. Try running the command again.`,
             flags: MessageFlags.Ephemeral,
           });
         }
@@ -216,7 +249,7 @@ module.exports = {
       });
 
       return interaction.editReply({
-        content: `📨 Contract offer successfully sent to <@${userId }>'s DMs for ${formattedTeamName}!`,
+        content: `📨 Contract offer successfully sent to <@${userId}>'s DMs for ${formattedTeamName}!`,
         flags: MessageFlags.Ephemeral,
       });
 

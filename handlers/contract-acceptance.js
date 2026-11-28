@@ -1,9 +1,16 @@
 const { ActionRowBuilder, ButtonBuilder, MessageFlags } = require('discord.js');
 const constants = require('../config/constants');
 const { buildPSLEmbed } = require('../utils/embed-helpers');
+const {
+  validateSheetContract,
+  getContractData,
+  updatePlayerTeamInSheet,
+  formatCurrency,
+} = require('../utils/spreadsheet-helpers');
+const { getRobloxUserProfile } = require('../utils/roblox-helpers');
 const { safeFetchMember, safeRoleAdd } = require('../utils/discord-helpers');
 const { logError } = require('../utils/error-handler');
-const { logCommandResult } = require('../utils/log-helpers');
+const { logValidationFailure, logCommandResult } = require('../utils/log-helpers');
 const { getTransferWindowContractState } = require('../utils/transfer-window-permissions');
 
 const CONTRACT_BUTTON_ACTIONS = new Set([
@@ -146,74 +153,181 @@ function createContractAcceptanceHandler(dependencies) {
 
   async function processAcceptance(interaction, client, teamName, userId, issuerId, isEmergency) {
     const formattedTeamName = `**${builderHelpers.getFormattedTeamName(teamName)}**`;
-    const playerDisplayName = interaction.member?.displayName
-      || interaction.user.displayName
-      || interaction.user.username;
+    const playerGuild = await client.guilds.fetch(constants.GUILD_ID);
+    const playerMember = await safeFetchMember(playerGuild, userId);
+    const playerDisplayName = playerMember?.displayName;
+
+    if (!playerDisplayName) {
+      throw new Error(`Could not resolve the server display name for player ${userId}.`);
+    }
 
     const failWithEmbed = async (title, description) => {
       await interaction.editReply({
-          embeds: [
-            buildPSLEmbed(client, constants.DEFAULT_EMBED_COLOR)
-              .setTitle(title)
-              .setDescription(description),
-          ],
-          components: [],
-        })
+        embeds: [
+          buildPSLEmbed(client, constants.DEFAULT_EMBED_COLOR)
+            .setTitle(title)
+            .setDescription(description),
+        ],
+        components: [],
+      })
         .catch(console.warn);
     };
 
     try {
+      const robloxData = await getRobloxUserProfile(playerDisplayName);
+      const sheetCheck = await validateSheetContract({
+        interaction,
+        command: 'contract-acceptance',
+        playerRobloxId: robloxData?.id,
+        playerDisplayName,
+        userId,
+        teamName,
+        formattedTeamName,
+        logValidationFailure,
+      });
+
+      if (!sheetCheck.valid) return;
+
       const { guild, teamInfo, embedColor } = await withTimeout(
         fetchTeamAndGuild(client, teamName),
         timers.GUILD_FETCH_TIMEOUT_MS,
         'Guild fetch timeout'
       );
 
-      if (isEmergency && teamInfo && teamInfo.emergencyContractsUsed >= constants.MAX_EMERGENCY_CONTRACTS_PER_TEAM) {
-        return failWithEmbed('❌ Contract Failed', `${formattedTeamName} has used all available emergency contract spots.`);
-      }
-
-      const [contractState, isLeagueOpen, activeContract, squadSize] = await Promise.all([
-        getTransferWindowContractState(teamName),
-        database.getLeagueState(),
-        database.getContractedTeam(userId),
-        database.getPlayersByTeam(teamName),
-      ]);
-
-      if (contractState.isDenied && !isEmergency) {
-        return failWithEmbed('❌ Contract Failed', `${formattedTeamName} is currently **denied from regular contracts**.`);
-      }
-
-      if (isEmergency && (contractState.isWindowOpen || contractState.isAllowedWhileClosed)) {
-        return failWithEmbed(
-          '❌ Contract Failed',
-          contractState.isWindowOpen
-            ? 'The transfer window **opened** while you were reviewing this offer. Use a regular contract instead.'
-            : `${formattedTeamName} is allowed to offer contracts freely while the transfer window is closed. Use a regular contract instead.`
-        );
-      }
-
-      if (!isEmergency && !contractState.isWindowOpen && !contractState.isAllowedWhileClosed) {
-        return failWithEmbed('❌ Contract Failed', 'The transfer window is **closed** and this team is not on the allowed list.');
-      }
-
-      if (activeContract) {
-        return failWithEmbed(
-          '❌ Contract Failed',
-          `You are already registered with **${builderHelpers.getFormattedTeamName(activeContract.teamName)}**.`
-        );
-      }
-
-      if (squadSize.length >= constants.MAX_ROSTER_SIZE) {
-        return failWithEmbed('❌ Contract Failed', `${formattedTeamName}'s roster has since reached its limit.`);
-      }
-
       const targetMember = await guild.members.fetch(userId);
-      await database.contractPlayer(userId, teamName, isLeagueOpen);
+      const acceptance = await database.withTeamBudgetLock(teamName, async ({ setBudgetSyncPending }) => {
+        const [
+          latestData,
+          contractState,
+          isLeagueOpen,
+          activeContract,
+          squadSize,
+          latestTeamInfo,
+        ] = await Promise.all([
+          getContractData(robloxData.id, teamName),
+          getTransferWindowContractState(teamName),
+          database.getLeagueState(),
+          database.getContractedTeam(userId),
+          database.getPlayersByTeam(teamName),
+          database.getTeamInfo(teamName),
+        ]);
 
-      let updatedTeamInfo = teamInfo;
-      if (isEmergency) {
-        updatedTeamInfo = await database.incrementEmergencyContract(teamName);
+        if (!latestData.player || !latestData.team
+          || !Number.isFinite(latestData.player.totalWage)
+          || latestData.player.totalWage < 0
+          || !Number.isFinite(latestData.team.budget)) {
+          throw new Error('Current player wage or team budget is unavailable; contract acceptance was not committed.');
+        }
+
+        if (isEmergency && latestTeamInfo?.emergencyContractsUsed >= constants.MAX_EMERGENCY_CONTRACTS_PER_TEAM) {
+          return { accepted: false, reason: 'EMERGENCY_LIMIT' };
+        }
+        if (contractState.isDenied && !isEmergency) {
+          return { accepted: false, reason: 'TEAM_DENIED' };
+        }
+        if (isEmergency && (contractState.isWindowOpen || contractState.isAllowedWhileClosed)) {
+          return { accepted: false, reason: contractState.isWindowOpen ? 'WINDOW_OPEN' : 'TEAM_ALLOWED' };
+        }
+        if (!isEmergency && !contractState.isWindowOpen && !contractState.isAllowedWhileClosed) {
+          return { accepted: false, reason: 'WINDOW_CLOSED' };
+        }
+        if (activeContract) {
+          return { accepted: false, reason: 'ALREADY_CONTRACTED', activeContract };
+        }
+        if (squadSize.length >= constants.MAX_ROSTER_SIZE) {
+          return { accepted: false, reason: 'ROSTER_FULL' };
+        }
+
+        const currentTeamBudget = latestData.team.budget;
+        const playerWage = latestData.player.totalWage;
+        if (playerWage > currentTeamBudget) {
+          return {
+            accepted: false,
+            reason: 'INSUFFICIENT_BUDGET',
+            playerWage,
+            currentTeamBudget,
+          };
+        }
+
+        await setBudgetSyncPending(true);
+        await database.contractPlayer(userId, teamName, isLeagueOpen);
+
+        let updatedTeamInfo = latestTeamInfo;
+        if (isEmergency) {
+          updatedTeamInfo = await database.incrementEmergencyContract(teamName);
+          if (!updatedTeamInfo) throw new Error('Emergency contract count could not be updated.');
+        }
+
+        const sheetWrite = await updatePlayerTeamInSheet(robloxData.id, teamName);
+        if (sheetWrite.success) {
+          await setBudgetSyncPending(false);
+        }
+
+        return {
+          accepted: true,
+          isLeagueOpen,
+          updatedTeamInfo,
+          playerWage,
+          currentTeamBudget,
+          newTeamBudget: currentTeamBudget - playerWage,
+          sheetWrite,
+        };
+      });
+
+      if (!acceptance.accepted) {
+        if (acceptance.reason === 'INSUFFICIENT_BUDGET') {
+          const { playerWage, currentTeamBudget } = acceptance;
+          await logValidationFailure(interaction, {
+            title: 'Insufficient Budget on Acceptance',
+            command: 'contract-acceptance',
+            details: [
+              { label: 'Player', value: `**${playerDisplayName}** (\`${userId}\`)` },
+              { label: 'Team', value: formattedTeamName },
+              { label: 'Required Wage', value: formatCurrency(playerWage) },
+              { label: 'Available Budget', value: formatCurrency(currentTeamBudget) },
+            ],
+            result: 'Team no longer has enough budget to complete this signing; contract aborted.',
+          });
+          return interaction.editReply({
+            content: `❌ ${formattedTeamName} no longer has enough budget to sign you (Wage: **${formatCurrency(playerWage)}** | Available: **${formatCurrency(currentTeamBudget)}**).`,
+            flags: MessageFlags.Ephemeral,
+          });
+        }
+
+        const failureMessages = {
+          EMERGENCY_LIMIT: `${formattedTeamName} has used all available emergency contract spots.`,
+          TEAM_DENIED: `${formattedTeamName} is currently **denied from regular contracts**.`,
+          WINDOW_OPEN: 'The transfer window **opened** while you were reviewing this offer. Use a regular contract instead.',
+          TEAM_ALLOWED: `${formattedTeamName} is allowed to offer contracts freely while the transfer window is closed. Use a regular contract instead.`,
+          WINDOW_CLOSED: 'The transfer window is **closed** and this team is not on the allowed list.',
+          ALREADY_CONTRACTED: `You are already registered with **${builderHelpers.getFormattedTeamName(acceptance.activeContract.teamName)}**.`,
+          ROSTER_FULL: `${formattedTeamName}'s roster has since reached its limit.`,
+        };
+        return failWithEmbed('❌ Contract Failed', failureMessages[acceptance.reason] || 'The contract could not be accepted.');
+      }
+
+      const {
+        isLeagueOpen,
+        updatedTeamInfo,
+        currentTeamBudget,
+        newTeamBudget,
+        sheetWrite,
+      } = acceptance;
+
+      if (!sheetWrite.success) {
+        await logCommandResult(interaction, {
+          type: 'error',
+          title: 'Contract Accepted With Spreadsheet Sync Failure',
+          command: 'contract-response',
+          commandLabel: 'Contract response buttons',
+          details: [
+            { label: 'Player', value: `**${targetMember.displayName}** (\`${userId}\`)` },
+            { label: 'Team', value: formattedTeamName },
+            { label: 'Team Budget', value: `${formatCurrency(currentTeamBudget)} ➔ ${formatCurrency(newTeamBudget)}` },
+          ],
+          result: 'MongoDB recorded the contract, but the Playersheet update failed. The team budget is locked pending staff reconciliation.',
+          terminalResult: `Contract recorded for ${userId}; Sheets sync failed for ${teamName}.`,
+        });
       }
 
       const offeringStaff = issuerId
@@ -228,6 +342,7 @@ function createContractAcceptanceHandler(dependencies) {
         details: [
           { label: 'Player', value: `**${targetMember.displayName}** (\`${userId}\`)`, terminalValue: `${targetMember.displayName} (${userId})` },
           { label: 'Team', value: formattedTeamName, terminalValue: teamName },
+          { label: 'Team Budget', value: `${formatCurrency(currentTeamBudget)} ➔ ${formatCurrency(newTeamBudget)}`, terminalValue: `${formatCurrency(currentTeamBudget)} -> ${formatCurrency(newTeamBudget)}` },
           { label: 'Offer Issuer', value: `**${offeringStaffDisplayName}** (\`${issuerId}\`)`, terminalValue: `${offeringStaffDisplayName} (${issuerId})` },
           { label: 'Contract Type', value: isEmergency ? 'Emergency' : 'Regular', terminalValue: isEmergency ? 'Emergency' : 'Regular' },
         ],
@@ -257,6 +372,10 @@ function createContractAcceptanceHandler(dependencies) {
           isEmergency
             ? `You have officially joined ${formattedTeamName} via an emergency contract! Good luck! 🏆`
             : `Welcome to ${formattedTeamName}! You are now an officially registered squad member. Good luck in this season! 🏆`
+        )
+        .addFields(
+          { name: 'Team Budget', value: `${formatCurrency(currentTeamBudget)} ➔ ${formatCurrency(newTeamBudget)}` },
+          ...(sheetWrite.success ? [] : [{ name: 'Spreadsheet Sync', value: 'Pending staff reconciliation.' }]),
         );
 
       await interaction.editReply({ embeds: [successEmbed], components: [] }).catch(console.warn);
@@ -271,12 +390,12 @@ function createContractAcceptanceHandler(dependencies) {
               : null;
 
             const contractEmbed = buildPSLEmbed(client, embedColor)
-            .setTitle(
-              isEmergency
-                ? `🚨 ${formattedTeamName} Emergency Contract`
-                : `${formattedTeamName} Official Contract`
-            )
-            .setThumbnail(interaction.user.displayAvatarURL());
+              .setTitle(
+                isEmergency
+                  ? `🚨 ${formattedTeamName} Emergency Contract`
+                  : `${formattedTeamName} Official Contract`
+              )
+              .setThumbnail(interaction.user.displayAvatarURL());
 
             const displayName = targetMember.displayName;
             const contractFields = [
@@ -287,7 +406,11 @@ function createContractAcceptanceHandler(dependencies) {
                   : `**${displayName}** has officially joined ${formattedTeamName}! 🎉`,
               },
               { name: 'Team Capacity', value: `**${capacityText}**` },
+              { name: 'Team Budget', value: `${formatCurrency(currentTeamBudget)} ➔ ${formatCurrency(newTeamBudget)}` },
             ];
+            if (!sheetWrite.success) {
+              contractFields.push({ name: 'Spreadsheet Sync', value: 'Pending staff reconciliation.' });
+            }
 
             if (isEmergency) {
               const emergencyContractsUsed = updatedTeamInfo?.emergencyContractsUsed ?? (teamInfo?.emergencyContractsUsed + 1);
@@ -404,8 +527,6 @@ function createContractAcceptanceHandler(dependencies) {
     }
 
     recordPlayerOperation(userId, action, teamName);
-
-    console.log(`\n🖱️ Button [${action}] by ${userId} for team: ${teamName}`);
 
     const isEmergency = action.startsWith('emergency');
     const isRefuse = action === 'refuse' || action === 'emergencyrefuse';

@@ -2,6 +2,7 @@ const { SlashCommandBuilder, MessageFlags } = require('discord.js');
 const database = require('../db/database');
 const builderHelpers = require('../utils/builder-helpers');
 const { requireOfficialGuild } = require('../utils/validations')
+const { getTeamSheetInfo, formatCurrency } = require('../utils/spreadsheet-helpers');
 const { buildPSLEmbed, formatGuildMemberDisplay } = require('../utils/embed-helpers');
 const { safeFetchMember } = require('../utils/discord-helpers')
 const constants = require('../config/constants');
@@ -24,10 +25,14 @@ module.exports = {
 
     const selectedTeam = interaction.options.getString('team');
     try {
-      const [teamInfo, contractedPlayers, role] = await Promise.all([
+      const sheetLookupPromise = getTeamSheetInfo(selectedTeam)
+        .then((sheetInfo) => ({ sheetInfo }))
+        .catch((error) => ({ sheetError: error }));
+      const [teamInfo, contractedPlayers, role, sheetLookup] = await Promise.all([
         database.getTeamInfo(selectedTeam),
         database.getPlayersByTeam(selectedTeam),
-        builderHelpers.getTeamRole(interaction.client, selectedTeam)
+        builderHelpers.getTeamRole(interaction.client, selectedTeam),
+        sheetLookupPromise,
       ]);
 
       const rawIds = contractedPlayers.map(p => p.userId);
@@ -48,7 +53,7 @@ module.exports = {
 
       const managerText = await resolveDisplayName(teamInfo?.manager);
       const assistantText = await resolveDisplayName(teamInfo?.assistantManager);
-      const playerCapacity = await builderHelpers.getDisplayedPlayersAmount(selectedTeam);
+      const playerCapacity = `${contractedPlayers.length}/${constants.MAX_ROSTER_SIZE}`;
 
       const playerLines = await Promise.all(
         Array.from({ length: constants.MAX_ROSTER_SIZE }, async (_, i) =>
@@ -59,8 +64,26 @@ module.exports = {
       );
 
       const formattedTeamName = `**${builderHelpers.getFormattedTeamName(selectedTeam)}**`;
+      const sheetInfo = sheetLookup.sheetInfo || null;
+      const sheetReadFailed = Boolean(sheetLookup.sheetError);
+      if (sheetLookup.sheetError) {
+        await logCommandResult(interaction, {
+          type: 'error',
+          title: 'Roster Sheets Lookup Failed',
+          command: 'roster',
+          details: [{ label: 'Team', value: `**${builderHelpers.getFormattedTeamName(selectedTeam)}**`, terminalValue: selectedTeam }],
+          result: 'The roster was displayed, but the team budget could not be retrieved from Google Sheets.',
+          terminalResult: `Sheets lookup failed for ${selectedTeam}.`,
+          error: sheetLookup.sheetError,
+        });
+      }
+
+      const teamBudget = sheetInfo && Number.isFinite(sheetInfo.budget)
+        ? `**${formatCurrency(sheetInfo.budget)}**`
+        : sheetReadFailed ? '**Unavailable (Sheets error)**' : '**N/A**';
 
       const rosterFields = [
+        { name: '💰 Current Budget', value: `${teamBudget}`, inline: false },
         { name: '💼 Management', value: `**M.:** ${managerText}\n**A.M.:** ${assistantText}`, inline: false },
         { name: '⚽ Registered Players', value: `\`[${playerCapacity}]\`\n${playerLines.join('\n')}`, inline: false },
         { name: '🚨 Emergency Contracts', value: `**${teamInfo?.emergencyContractsUsed ?? 0}/${constants.MAX_EMERGENCY_CONTRACTS_PER_TEAM}** used`, inline: false },

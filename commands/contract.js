@@ -8,7 +8,7 @@ const builderHelpers = require('../utils/builder-helpers');
 const { canManageTeam, requireOfficialGuild, isRegistered } = require('../utils/validations');
 const { getRobloxUserProfile } = require('../utils/roblox-helpers');
 const { getTransferWindowContractState } = require('../utils/transfer-window-permissions');
-const { validateSheetContract, formatCurrency } = require('../utils/spreadsheet-helpers');
+const { validateSheetContract } = require('../utils/spreadsheet-helpers');
 const { buildContractOfferPayload, isDMDeliveryError } = require('../utils/contract-offer');
 const { logCommandResult, logValidationFailure } = require('../utils/log-helpers');
 
@@ -189,17 +189,6 @@ module.exports = {
       });
 
       if (!sheetCheck.valid) return;
-
-      const playerWage = sheetCheck.player.totalWage;
-      const teamBudget = sheetCheck.team.budget;
-
-      if (playerWage > teamBudget) {
-        await logContractValidationFailure('Insufficient Team Budget', 'The selected team does not have enough budget to offer a contract to this player; no offer was sent.');
-        return interaction.editReply({
-          content: `❌ **${builderHelpers.getFormattedTeamName(selectedTeam)}** does not have enough budget to offer a contract to this player (wage: **${formatCurrency(playerWage)}**, budget: **${formatCurrency(teamBudget)}**).`,
-          flags: MessageFlags.Ephemeral,
-        });
-      }
 
       const role = await builderHelpers.getTeamRole(interaction.client, selectedTeam);
       const embedColor = role?.color || constants.DEFAULT_EMBED_COLOR;

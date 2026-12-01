@@ -6,6 +6,7 @@ const { buildPSLEmbed } = require('../utils/embed-helpers');
 const {
   validateSheetContract,
   getContractData,
+  getTeamSheetInfo,
   updatePlayerTeamInSheet,
   formatCurrency,
   formatBudgetChange,
@@ -161,9 +162,7 @@ module.exports = {
         const isStaff = isManager || isAssistant;
         const staffRole = isManager ? 'manager' : 'assistant';
         const globalStaffRoleId = isManager ? constants.MANAGER_ROLE_ID : constants.ASSISTANT_MANAGER_ROLE_ID;
-        const playerWage = latestData.player.totalWage;
         const teamBudget = latestData.team.budget;
-        const newBudget = teamBudget + playerWage;
 
         await setBudgetSyncPending(true);
         const release = await database.releasePlayer(userId);
@@ -177,8 +176,33 @@ module.exports = {
           teamInfo = updatedInfo;
         }
 
-        const sheetWrite = await updatePlayerTeamInSheet(robloxData.id, 'F/A', playerTeam);
-        if (sheetWrite.success) await setBudgetSyncPending(false);
+        const sheetWrite = await updatePlayerTeamInSheet(robloxData.id, 'F/A', 'PLAYER', playerTeam);
+        let newBudget = null;
+        let budgetVerified = false;
+        if (sheetWrite.success) {
+          try {
+            const updatedTeam = await getTeamSheetInfo(playerTeam);
+            if (!Number.isFinite(updatedTeam?.budget)) {
+              throw new Error(`Updated budget for ${playerTeam} could not be read from the Squadsheets.`);
+            }
+            newBudget = updatedTeam.budget;
+            await setBudgetSyncPending(false);
+            budgetVerified = true;
+          } catch (error) {
+            await logCommandResult(interaction, {
+              type: 'error',
+              title: 'Release Completed With Budget Verification Failure',
+              command: 'release',
+              details: [
+                { label: 'Player', value: `**${displayName}** (\`${userId}\`)` },
+                { label: 'Team', value: formattedTeamName },
+              ],
+              result: 'The Playersheet row was updated, but the resulting team budget could not be verified. The team budget is locked pending staff reconciliation.',
+              terminalResult: `Release recorded for ${userId}; budget verification failed for ${playerTeam}.`,
+              error,
+            });
+          }
+        }
 
         return {
           released: true,
@@ -187,6 +211,7 @@ module.exports = {
           globalStaffRoleId,
           teamBudget,
           newBudget,
+          budgetVerified,
           sheetWrite,
         };
       });
@@ -198,7 +223,7 @@ module.exports = {
             ? `❌ You no longer have permission to release players from ${formattedTeamName}.`
             : releaseResult.reason === 'SHEET_TEAM_MISMATCH'
               ? `❌ ${displayName} is not listed under ${formattedTeamName} in the Playersheet. No release or budget change was made. Contact staff to reconcile the records.`
-            : '⚠️ This player’s contract changed while the release was processing. Refresh and try again.';
+              : '⚠️ This player’s contract changed while the release was processing. Refresh and try again.';
         return interaction.editReply({
           content: failureMessage,
           flags: MessageFlags.Ephemeral,
@@ -211,10 +236,11 @@ module.exports = {
         globalStaffRoleId,
         teamBudget,
         newBudget,
+        budgetVerified,
         sheetWrite,
       } = releaseResult;
       const staffRoleName = staffRole === 'manager' ? 'Manager' : 'Assistant Manager';
-      if (!sheetWrite.success) {
+      if (!budgetVerified && !sheetWrite.success) {
         await logCommandResult(interaction, {
           type: 'error',
           title: 'Release Completed With Spreadsheet Sync Failure',
@@ -234,7 +260,7 @@ module.exports = {
         details: [
           { label: 'Player', value: `**${displayName}** (\`${userId}\`)`, terminalValue: `${displayName} (${userId})` },
           { label: 'Team', value: `**${builderHelpers.getFormattedTeamName(playerTeam)}**`, terminalValue: playerTeam },
-          { label: 'Team Budget', value: formatBudgetChange(teamBudget, newBudget, sheetWrite.success), terminalValue: formatBudgetChange(teamBudget, newBudget, sheetWrite.success) },
+          { label: 'Team Budget', value: formatBudgetChange(teamBudget, newBudget, budgetVerified), terminalValue: formatBudgetChange(teamBudget, newBudget, budgetVerified) },
           ...(isStaff ? [{ label: 'Staff Position Cleared', value: `\`${staffRoleName}\``, terminalValue: staffRoleName }] : []),
         ],
         result: isStaff
@@ -243,9 +269,9 @@ module.exports = {
       });
 
       const releasedText = `✅ **${displayName}** has been released from ${formattedTeamName}`
-      const remainingBudget = sheetWrite.success
+      const remainingBudget = budgetVerified
         ? `The team budget has been updated from ${formatCurrency(teamBudget)} to ${formatCurrency(newBudget)}.`
-        : 'The release was saved, but the spreadsheet budget was not updated. Staff have been notified.';
+        : 'The release was saved, but the updated team budget could not be confirmed. Staff have been notified.';
 
       await interaction.editReply({
         content: isStaff
@@ -323,7 +349,7 @@ module.exports = {
                 },
                 {
                   name: 'Team Budget',
-                  value: formatBudgetChange(teamBudget, newBudget, sheetWrite.success),
+                  value: formatBudgetChange(teamBudget, newBudget, budgetVerified),
                 },
                 ...(!sheetWrite.success
                   ? [{ name: 'Spreadsheet Sync', value: 'Pending staff reconciliation.' }]

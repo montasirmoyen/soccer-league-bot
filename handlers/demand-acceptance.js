@@ -4,6 +4,7 @@ const { buildPSLEmbed } = require('../utils/embed-helpers');
 const {
   validateSheetContract,
   getContractData,
+  getTeamSheetInfo,
   updatePlayerTeamInSheet,
   formatCurrency,
   formatBudgetChange,
@@ -227,9 +228,7 @@ function createDemandAcceptanceHandler(dependencies) {
         return { accepted: false };
       }
 
-      const playerWage = latestData.player.totalWage;
       const budgetBefore = latestData.team.budget;
-      const budgetAfter = budgetBefore + playerWage;
       await setBudgetSyncPending(true);
 
       let release;
@@ -262,8 +261,26 @@ function createDemandAcceptanceHandler(dependencies) {
         return { accepted: false };
       }
 
-      const sheetWrite = await updatePlayerTeamInSheet(robloxData.id, 'F/A', teamName);
-      if (sheetWrite.success) await setBudgetSyncPending(false);
+      const sheetWrite = await updatePlayerTeamInSheet(robloxData.id, 'F/A', undefined, teamName);
+      let budgetAfter = null;
+      let budgetVerified = false;
+      if (sheetWrite.success) {
+        try {
+          const updatedTeam = await getTeamSheetInfo(teamName);
+          if (!Number.isFinite(updatedTeam?.budget)) {
+            throw new Error(`Updated budget for ${teamName} could not be read from the Squadsheets.`);
+          }
+          budgetAfter = updatedTeam.budget;
+          await setBudgetSyncPending(false);
+          budgetVerified = true;
+        } catch (error) {
+          await logError(error, client, {
+            playerId,
+            teamName,
+            action: 'VERIFY_TEAM_BUDGET_AFTER_DEMAND_RELEASE',
+          });
+        }
+      }
 
       return {
         accepted: true,
@@ -271,6 +288,7 @@ function createDemandAcceptanceHandler(dependencies) {
         latestTeamInfo,
         budgetBefore,
         budgetAfter,
+        budgetVerified,
         sheetWrite,
       };
     });
@@ -296,6 +314,7 @@ function createDemandAcceptanceHandler(dependencies) {
       latestTeamInfo,
       budgetBefore,
       budgetAfter,
+      budgetVerified,
       sheetWrite,
     } = acceptance;
     const roleRemoved = latestTeamInfo?.roleId
@@ -309,7 +328,7 @@ function createDemandAcceptanceHandler(dependencies) {
       details: [
         { label: 'Player', value: `**${member.displayName}** (\`${playerId}\`)`, terminalValue: `${member.displayName} (${playerId})` },
         { label: 'Team', value: `**${builderHelpers.getFormattedTeamName(teamName)}**`, terminalValue: teamName },
-        { label: 'Team Budget', value: formatBudgetChange(budgetBefore, budgetAfter, sheetWrite.success), terminalValue: formatBudgetChange(budgetBefore, budgetAfter, sheetWrite.success) },
+        { label: 'Team Budget', value: formatBudgetChange(budgetBefore, budgetAfter, budgetVerified), terminalValue: formatBudgetChange(budgetBefore, budgetAfter, budgetVerified) },
         { label: 'Decision', value: 'Accepted', terminalValue: 'Accepted' },
         { label: 'Demands Used', value: `${updatedHistory.demandsUsed}/${constants.MAX_DEMANDS_PER_PLAYER}`, terminalValue: `${updatedHistory.demandsUsed}/${constants.MAX_DEMANDS_PER_PLAYER}` },
       ],
@@ -317,7 +336,7 @@ function createDemandAcceptanceHandler(dependencies) {
       terminalResult: `Demand accepted for ${member.displayName} (${playerId}) from ${teamName}.`,
     });
 
-    if (!sheetWrite.success) {
+    if (!budgetVerified) {
       await logCommandResult(interaction, {
         type: 'error',
         title: 'Demand Accepted With Spreadsheet Sync Failure',
@@ -328,8 +347,8 @@ function createDemandAcceptanceHandler(dependencies) {
           { label: 'Team', value: `**${builderHelpers.getFormattedTeamName(teamName)}**` },
           { label: 'Team Budget', value: formatBudgetChange(budgetBefore, budgetAfter, false) },
         ],
-        result: 'MongoDB recorded the release, but the Playersheet update failed. The team budget is locked pending staff reconciliation.',
-        terminalResult: `Demand release recorded for ${playerId}; Sheets sync failed for ${teamName}.`,
+        result: 'MongoDB recorded the release, but the spreadsheet update or resulting budget could not be verified. The team budget is locked pending staff reconciliation.',
+        terminalResult: `Demand release recorded for ${playerId}; budget sync requires reconciliation for ${teamName}.`,
       });
     }
 
@@ -342,8 +361,8 @@ function createDemandAcceptanceHandler(dependencies) {
       )
       .addFields(
         { name: 'Staff Responsible', value: handlerDisplayName },
-        { name: 'Team Budget', value: formatBudgetChange(budgetBefore, budgetAfter, sheetWrite.success) },
-        ...(!sheetWrite.success
+        { name: 'Team Budget', value: formatBudgetChange(budgetBefore, budgetAfter, budgetVerified) },
+        ...(!budgetVerified
           ? [{ name: 'Spreadsheet Sync', value: 'Pending staff reconciliation.' }]
           : []),
       );
@@ -366,7 +385,7 @@ function createDemandAcceptanceHandler(dependencies) {
         handlerDisplayName,
         budgetBefore,
         budgetAfter,
-        sheetWrite.success
+        budgetVerified
       );
     } catch (error) {
       await logError(error, client, { playerId, teamName, action: 'POST_ACCEPTED_DEMAND' });
@@ -385,7 +404,7 @@ function createDemandAcceptanceHandler(dependencies) {
     if (!requestUpdated) followUpIssues.push('The demand review message could not be updated.');
     if (!announcementPosted) followUpIssues.push('The public demand announcement channel was unavailable.');
     if (!roleRemoved) followUpIssues.push('The player’s team role could not be removed.');
-    if (!sheetWrite.success) followUpIssues.push('The Playersheet update failed; staff reconciliation is required.');
+    if (!budgetVerified) followUpIssues.push('The Playersheet update or resulting budget could not be verified; staff reconciliation is required.');
     if (!rosterUpdated) followUpIssues.push('The public roster could not be refreshed.');
     if (followUpIssues.length) {
       await logCommandResult(interaction, {

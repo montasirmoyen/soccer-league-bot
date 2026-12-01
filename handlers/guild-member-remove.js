@@ -82,6 +82,7 @@ module.exports = {
           const sheetWrite = await updatePlayerTeamInSheet(
             robloxData.id,
             'F/A',
+            'PLAYER',
             activeContract.teamName
           );
           if (sheetWrite.success) {

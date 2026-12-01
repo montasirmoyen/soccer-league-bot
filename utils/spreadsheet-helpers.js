@@ -58,7 +58,7 @@ function formatCurrency(amount) {
 }
 
 function formatBudgetChange(before, after, synchronized) {
-  if (!synchronized) return 'Not updated — spreadsheet sync pending; staff notified.';
+  if (!synchronized) return 'Budget update could not be verified — spreadsheet sync pending; staff notified.';
   return `${formatCurrency(before)} ➔ ${formatCurrency(after)}`;
 }
 
@@ -336,7 +336,7 @@ async function validateSheetContract({
   return { valid: true, player, team };
 }
 
-async function updatePlayerTeamInSheet(robloxId, newTeamName, expectedCurrentTeam = null) {
+async function updatePlayerTeamInSheet(robloxId, newTeamName, newRoleName, expectedCurrentTeam = null) {
   try {
     if (!normalizeRobloxId(robloxId)) {
       return { success: false, reason: 'A numeric Roblox ID is required for spreadsheet writes.' };
@@ -354,24 +354,66 @@ async function updatePlayerTeamInSheet(robloxId, newTeamName, expectedCurrentTea
       };
     }
 
-    const targetCell = `'[PSL26] Playersheet'!M${player.rowNumber}`;
-    const formattedValue = String(newTeamName).trim().toUpperCase();
+    const targetTeamCell = `'[PSL26] Playersheet'!M${player.rowNumber}`;
+    const targetRoleCell = `'[PSL26] Playersheet'!O${player.rowNumber}`;
+    const formattedTeamValue = String(newTeamName).trim().toUpperCase();
+    const formattedRoleValue = String(newRoleName ?? '').trim().toUpperCase() || 'PLAYER';
 
-    await sheets.spreadsheets.values.update({
+    await sheets.spreadsheets.values.batchUpdate({
       spreadsheetId: constants.SPREADSHEET_ID,
-      range: targetCell,
-      valueInputOption: 'USER_ENTERED',
       requestBody: {
-        values: [[formattedValue]],
+        valueInputOption: 'USER_ENTERED',
+        data: [
+          { range: targetTeamCell, values: [[formattedTeamValue]] },
+          { range: targetRoleCell, values: [[formattedRoleValue]] },
+        ],
       },
     }, { timeout: 15000 });
 
-    return { success: true, cell: targetCell, value: formattedValue };
+    return { success: true, cells: [targetTeamCell, targetRoleCell], values: [formattedTeamValue, formattedRoleValue] };
   } catch (error) {
     const safeError = safeSheetsError('player team write', error);
     console.error(`❌ [Google Sheets] ${safeError.message}`);
     return { success: false, reason: safeError.message };
   }
+}
+
+async function restorePlayerSheetState(robloxId, previousTeamName, previousRoleName, updatedTeamName, budgetTeamName) {
+  const previousTeam = String(previousTeamName || 'F/A').trim().toUpperCase();
+  const previousRole = String(previousRoleName || 'PLAYER').trim().toUpperCase();
+  let player = await getPlayerSheetInfo(robloxId);
+  if (!player) throw new Error('Player could not be found while verifying the Playersheet rollback.');
+
+  const alreadyRestored = isPlayerAssignedToTeam(player, previousTeam)
+    && String(player.role || 'PLAYER').trim().toUpperCase() === previousRole;
+  if (!alreadyRestored) {
+    if (!isPlayerAssignedToTeam(player, updatedTeamName)) {
+      throw new Error('Playersheet team changed unexpectedly; rollback was not attempted.');
+    }
+
+    const sheetWrite = await updatePlayerTeamInSheet(
+      robloxId,
+      previousTeam,
+      previousRole,
+      updatedTeamName,
+    );
+    if (!sheetWrite.success) {
+      throw new Error(sheetWrite.reason || 'Playersheet rollback failed.');
+    }
+  }
+
+  player = await getPlayerSheetInfo(robloxId);
+  if (!player
+    || !isPlayerAssignedToTeam(player, previousTeam)
+    || String(player.role || 'PLAYER').trim().toUpperCase() !== previousRole) {
+    throw new Error('Playersheet rollback could not be verified.');
+  }
+
+  const team = await getTeamSheetInfo(budgetTeamName);
+  if (!Number.isFinite(team?.budget)) {
+    throw new Error(`Restored budget for ${budgetTeamName} could not be read from the Squadsheets.`);
+  }
+  return team;
 }
 
 module.exports = {
@@ -387,4 +429,5 @@ module.exports = {
   getContractData,
   validateSheetContract,
   updatePlayerTeamInSheet,
+  restorePlayerSheetState,
 };

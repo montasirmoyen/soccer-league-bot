@@ -4,8 +4,11 @@ const { buildPSLEmbed } = require('../utils/embed-helpers');
 const {
   validateSheetContract,
   getContractData,
+  getTeamSheetInfo,
+  restorePlayerSheetState,
   updatePlayerTeamInSheet,
   formatCurrency,
+  formatBudgetChange,
 } = require('../utils/spreadsheet-helpers');
 const { getRobloxUserProfile } = require('../utils/roblox-helpers');
 const { safeFetchMember, safeRoleAdd } = require('../utils/discord-helpers');
@@ -203,6 +206,7 @@ function createContractAcceptanceHandler(dependencies) {
           activeContract,
           squadSize,
           latestTeamInfo,
+          individualContractsUsed,
         ] = await Promise.all([
           getContractData(robloxData.id, teamName),
           getTransferWindowContractState(teamName),
@@ -210,6 +214,7 @@ function createContractAcceptanceHandler(dependencies) {
           database.getContractedTeam(userId),
           database.getPlayersByTeam(teamName),
           database.getTeamInfo(teamName),
+          database.getIndividualContractsCount(userId),
         ]);
 
         if (!latestData.player || !latestData.team
@@ -239,62 +244,129 @@ function createContractAcceptanceHandler(dependencies) {
         }
 
         const currentTeamBudget = latestData.team.budget;
-        const playerWage = latestData.player.totalWage;
-        if (playerWage > currentTeamBudget) {
+        const previousTeamName = latestData.player.currentTeam || 'F/A';
+        const previousRoleName = latestData.player.role || 'PLAYER';
+
+        await setBudgetSyncPending(true);
+        const rollbackSheetUpdate = async () => {
+          try {
+            await restorePlayerSheetState(
+              robloxData.id,
+              previousTeamName,
+              previousRoleName,
+              teamName,
+              teamName,
+            );
+            await setBudgetSyncPending(false);
+            return true;
+          } catch (error) {
+            await logError(error, client, {
+              userId,
+              teamName,
+              action: 'ROLLBACK_CONTRACT_SHEET_UPDATE',
+            });
+            return false;
+          }
+        };
+
+        const sheetWrite = await updatePlayerTeamInSheet(robloxData.id, teamName, 'PLAYER', previousTeamName);
+        if (!sheetWrite.success) {
+          const rollbackSucceeded = await rollbackSheetUpdate();
           return {
             accepted: false,
-            reason: 'INSUFFICIENT_BUDGET',
-            playerWage,
+            reason: rollbackSucceeded ? 'SHEET_WRITE_FAILED' : 'BUDGET_ROLLBACK_FAILED',
+            sheetWrite,
             currentTeamBudget,
           };
         }
 
-        await setBudgetSyncPending(true);
-        await database.contractPlayer(userId, teamName, isLeagueOpen);
+        let newTeamBudget;
+        try {
+          const updatedTeam = await getTeamSheetInfo(teamName);
+          if (!Number.isFinite(updatedTeam?.budget)) {
+            throw new Error(`Updated budget for ${teamName} could not be read from the Squadsheets.`);
+          }
+          newTeamBudget = updatedTeam.budget;
+        } catch (error) {
+          await logError(error, client, {
+            userId,
+            teamName,
+            action: 'VERIFY_TEAM_BUDGET_AFTER_CONTRACT',
+          });
+          const rollbackSucceeded = await rollbackSheetUpdate();
+          return {
+            accepted: false,
+            reason: rollbackSucceeded ? 'BUDGET_UNAVAILABLE' : 'BUDGET_ROLLBACK_FAILED',
+            currentTeamBudget,
+            sheetWrite,
+          };
+        }
+
+        if (newTeamBudget < 0) {
+          const rollbackSucceeded = await rollbackSheetUpdate();
+          return {
+            accepted: false,
+            reason: rollbackSucceeded ? 'INSUFFICIENT_BUDGET' : 'BUDGET_ROLLBACK_FAILED',
+            currentTeamBudget,
+            resultingTeamBudget: newTeamBudget,
+            sheetWrite,
+          };
+        }
 
         let updatedTeamInfo = latestTeamInfo;
-        if (isEmergency) {
-          updatedTeamInfo = await database.incrementEmergencyContract(teamName);
-          if (!updatedTeamInfo) throw new Error('Emergency contract count could not be updated.');
+        try {
+          await database.contractPlayer(userId, teamName, isLeagueOpen);
+          if (isEmergency) {
+            updatedTeamInfo = await database.incrementEmergencyContract(teamName);
+            if (!updatedTeamInfo) throw new Error('Emergency contract count could not be updated.');
+          }
+        } catch (error) {
+          const activeContract = await database.getContractedTeam(userId).catch(() => null);
+          if (!activeContract) {
+            if (isLeagueOpen) {
+              await database.setIndividualContractsCount(userId, individualContractsUsed);
+            }
+            await rollbackSheetUpdate();
+          }
+          throw error;
         }
-
-        const sheetWrite = await updatePlayerTeamInSheet(robloxData.id, teamName);
-        if (sheetWrite.success) {
-          await setBudgetSyncPending(false);
-        }
+        await setBudgetSyncPending(false);
 
         return {
           accepted: true,
           isLeagueOpen,
           updatedTeamInfo,
-          playerWage,
           currentTeamBudget,
-          newTeamBudget: currentTeamBudget - playerWage,
+          newTeamBudget,
+          budgetVerified: true,
           sheetWrite,
         };
       });
 
       if (!acceptance.accepted) {
         if (acceptance.reason === 'INSUFFICIENT_BUDGET') {
-          const { playerWage, currentTeamBudget } = acceptance;
+          const { currentTeamBudget, resultingTeamBudget } = acceptance;
           await logValidationFailure(interaction, {
-            title: 'Insufficient Budget on Acceptance',
+            title: 'Official Budget Would Become Negative',
             command: 'contract-acceptance',
             details: [
               { label: 'Player', value: `**${playerDisplayName}** (\`${userId}\`)` },
               { label: 'Team', value: formattedTeamName },
-              { label: 'Required Wage', value: formatCurrency(playerWage) },
-              { label: 'Available Budget', value: formatCurrency(currentTeamBudget) },
+              { label: 'Budget Before', value: formatCurrency(currentTeamBudget) },
+              { label: 'Official Budget After Update', value: formatCurrency(resultingTeamBudget) },
             ],
-            result: 'Team no longer has enough budget to complete this signing; contract aborted.',
+            result: 'The spreadsheet calculated a negative team budget after the proposed signing. The Playersheet was restored and the contract was not recorded.',
           });
           return interaction.editReply({
-            content: `❌ ${formattedTeamName} no longer has enough budget to sign you (Wage: **${formatCurrency(playerWage)}** | Available: **${formatCurrency(currentTeamBudget)}**).`,
+            content: `❌ ${formattedTeamName} cannot accept this contract because the official spreadsheet budget would become **${formatCurrency(resultingTeamBudget)}** (current: **${formatCurrency(currentTeamBudget)}**). No contract was recorded.`,
             flags: MessageFlags.Ephemeral,
           });
         }
 
         const failureMessages = {
+          SHEET_WRITE_FAILED: 'The Playersheet update failed, so the contract was not recorded. Try again after staff verifies the spreadsheet.',
+          BUDGET_UNAVAILABLE: 'The official updated budget could not be read, so the contract was not recorded. Staff have been notified.',
+          BUDGET_ROLLBACK_FAILED: 'The budget could not be verified and the Playersheet could not be safely restored. Staff reconciliation is required.',
           EMERGENCY_LIMIT: `${formattedTeamName} has used all available emergency contract spots.`,
           TEAM_DENIED: `${formattedTeamName} is currently **denied from regular contracts**.`,
           WINDOW_OPEN: 'The transfer window **opened** while you were reviewing this offer. Use a regular contract instead.',
@@ -311,22 +383,22 @@ function createContractAcceptanceHandler(dependencies) {
         updatedTeamInfo,
         currentTeamBudget,
         newTeamBudget,
-        sheetWrite,
+        budgetVerified,
       } = acceptance;
 
-      if (!sheetWrite.success) {
+      if (!budgetVerified) {
         await logCommandResult(interaction, {
           type: 'error',
-          title: 'Contract Accepted With Spreadsheet Sync Failure',
+          title: 'Contract Accepted With Budget Sync Issue',
           command: 'contract-response',
           commandLabel: 'Contract response buttons',
           details: [
             { label: 'Player', value: `**${targetMember.displayName}** (\`${userId}\`)` },
             { label: 'Team', value: formattedTeamName },
-            { label: 'Team Budget', value: `${formatCurrency(currentTeamBudget)} ➔ ${formatCurrency(newTeamBudget)}` },
+            { label: 'Team Budget', value: formatBudgetChange(currentTeamBudget, newTeamBudget, false) },
           ],
-          result: 'MongoDB recorded the contract, but the Playersheet update failed. The team budget is locked pending staff reconciliation.',
-          terminalResult: `Contract recorded for ${userId}; Sheets sync failed for ${teamName}.`,
+          result: 'MongoDB recorded the contract, but the spreadsheet update or resulting budget could not be verified. The team budget is locked pending staff reconciliation.',
+          terminalResult: `Contract recorded for ${userId}; budget sync requires reconciliation for ${teamName}.`,
         });
       }
 
@@ -342,7 +414,7 @@ function createContractAcceptanceHandler(dependencies) {
         details: [
           { label: 'Player', value: `**${targetMember.displayName}** (\`${userId}\`)`, terminalValue: `${targetMember.displayName} (${userId})` },
           { label: 'Team', value: formattedTeamName, terminalValue: teamName },
-          { label: 'Team Budget', value: `${formatCurrency(currentTeamBudget)} ➔ ${formatCurrency(newTeamBudget)}`, terminalValue: `${formatCurrency(currentTeamBudget)} -> ${formatCurrency(newTeamBudget)}` },
+          { label: 'Team Budget', value: formatBudgetChange(currentTeamBudget, newTeamBudget, budgetVerified), terminalValue: formatBudgetChange(currentTeamBudget, newTeamBudget, budgetVerified) },
           { label: 'Offer Issuer', value: `**${offeringStaffDisplayName}** (\`${issuerId}\`)`, terminalValue: `${offeringStaffDisplayName} (${issuerId})` },
           { label: 'Contract Type', value: isEmergency ? 'Emergency' : 'Regular', terminalValue: isEmergency ? 'Emergency' : 'Regular' },
         ],
@@ -374,8 +446,8 @@ function createContractAcceptanceHandler(dependencies) {
             : `Welcome to ${formattedTeamName}! You are now an officially registered squad member. Good luck in this season! 🏆`
         )
         .addFields(
-          { name: 'Team Budget', value: `${formatCurrency(currentTeamBudget)} ➔ ${formatCurrency(newTeamBudget)}` },
-          ...(sheetWrite.success ? [] : [{ name: 'Spreadsheet Sync', value: 'Pending staff reconciliation.' }]),
+          { name: 'Team Budget', value: formatBudgetChange(currentTeamBudget, newTeamBudget, budgetVerified) },
+          ...(budgetVerified ? [] : [{ name: 'Spreadsheet Sync', value: 'Pending staff reconciliation.' }]),
         );
 
       await interaction.editReply({ embeds: [successEmbed], components: [] }).catch(console.warn);
@@ -406,9 +478,9 @@ function createContractAcceptanceHandler(dependencies) {
                   : `**${displayName}** has officially joined ${formattedTeamName}! 🎉`,
               },
               { name: 'Team Capacity', value: `**${capacityText}**` },
-              { name: 'Team Budget', value: `${formatCurrency(currentTeamBudget)} ➔ ${formatCurrency(newTeamBudget)}` },
+              { name: 'Team Budget', value: formatBudgetChange(currentTeamBudget, newTeamBudget, budgetVerified) },
             ];
-            if (!sheetWrite.success) {
+            if (!budgetVerified) {
               contractFields.push({ name: 'Spreadsheet Sync', value: 'Pending staff reconciliation.' });
             }
 

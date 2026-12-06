@@ -54,9 +54,6 @@ module.exports = {
         });
       }
 
-      cooldowns.set(userId, now);
-      setTimeout(() => cooldowns.delete(userId), cooldownAmount);
-
       const embed = buildPSLEmbed(interaction.client, constants.DEFAULT_EMBED_COLOR)
         .setTitle('🏃 Free Agent Registration')
         .setDescription(
@@ -84,9 +81,20 @@ module.exports = {
       }
 
       await targetChannel.send({ content: `<@${userId}>`, embeds: [embed] });
+      cooldowns.set(userId, now);
+      setTimeout(() => cooldowns.delete(userId), cooldownAmount);
       await interaction.editReply({
         content: '✅ You have been registered as a free agent!',
         flags: MessageFlags.Ephemeral
+      });
+      await logCommandResult(interaction, {
+        command: 'free-agent',
+        title: 'Free Agent Registration Completed',
+        details: [
+          { label: 'Player', value: `**${displayName}** (\`${userId}\`)`, terminalValue: `${displayName} (${userId})` },
+        ],
+        result: 'The free agent announcement was posted successfully.',
+        terminalResult: 'Free agent announcement posted.',
       });
     } catch (error) {
       await logCommandResult(interaction, {

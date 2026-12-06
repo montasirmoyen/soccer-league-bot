@@ -48,13 +48,31 @@ const TIMERS = {
   DEFAULT_COMMAND_COOLDOWN_MS: 2000,
   MANAGING_COMMAND_COOLDOWN_MS: 4000,
   BUTTON_COOLDOWN_MS: 1000,
-  COMMAND_EXECUTION_TIMEOUT_MS: 30000,
+  COMMAND_EXECUTION_TIMEOUT_MS: 60000,
+  TEAM_BUDGET_COMMAND_TIMEOUT_MS: 5 * 60 * 1000,
+  CONTRACT_COMMAND_TIMEOUT_MS: 2 * 60 * 1000,
+  ROSTER_COMMAND_TIMEOUT_MS: 2 * 60 * 1000,
+  MATCH_NOTIFICATION_TIMEOUT_MS: 10 * 60 * 1000,
+  BULK_DM_TIMEOUT_MS: 14 * 60 * 1000,
   GROUP_SYNC_COMMAND_TIMEOUT_MS: 14 * 60 * 1000,
-  ACCEPT_FLOW_TIMEOUT_MS: 25000,
-  GUILD_FETCH_TIMEOUT_MS: 8000,
+  ACCEPT_FLOW_TIMEOUT_MS: 5 * 60 * 1000,
+  GUILD_FETCH_TIMEOUT_MS: 15000,
   NOTIFICATION_TIMEOUT_MS: 5000,
-  PLAYER_OPERATION_LOCK_MS: 30000,
+  PLAYER_OPERATION_LOCK_MS: 15 * 60 * 1000,
   CLEANUP_INTERVAL_MS: 10 * 60 * 1000,
+};
+
+const COMMAND_EXECUTION_TIMEOUTS = {
+  appoint: TIMERS.TEAM_BUDGET_COMMAND_TIMEOUT_MS,
+  release: TIMERS.TEAM_BUDGET_COMMAND_TIMEOUT_MS,
+  disband: TIMERS.TEAM_BUDGET_COMMAND_TIMEOUT_MS,
+  contract: TIMERS.CONTRACT_COMMAND_TIMEOUT_MS,
+  'emergency-contract': TIMERS.CONTRACT_COMMAND_TIMEOUT_MS,
+  roster: TIMERS.ROSTER_COMMAND_TIMEOUT_MS,
+  'view-profile': TIMERS.ROSTER_COMMAND_TIMEOUT_MS,
+  'match-inform': TIMERS.MATCH_NOTIFICATION_TIMEOUT_MS,
+  dm: TIMERS.BULK_DM_TIMEOUT_MS,
+  'group-sync': TIMERS.GROUP_SYNC_COMMAND_TIMEOUT_MS,
 };
 
 const MANAGING_COMMANDS = [
@@ -64,6 +82,7 @@ const MANAGING_COMMANDS = [
 const userCooldowns = new Map();
 const buttonCooldowns = new Map();
 const playerOperations = new Map();
+const inFlightCommands = new Map();
 
 function hasUserCooldown(userId, command) {
   const key = `${userId}:${command}`;
@@ -233,9 +252,17 @@ async function bootstrap() {
 
     const userId = interaction.user.id;
     const command = interaction.commandName;
+    const executionKey = `${userId}:${command}`;
     const cooldown = MANAGING_COMMANDS.includes(command)
       ? TIMERS.MANAGING_COMMAND_COOLDOWN_MS
       : TIMERS.DEFAULT_COMMAND_COOLDOWN_MS;
+
+    if (inFlightCommands.has(executionKey)) {
+      return safeReply(interaction, {
+        content: `⏳ Your previous /${command} request is still running. Please wait for it to finish before trying again.`,
+        flags: MessageFlags.Ephemeral,
+      });
+    }
 
     if (hasUserCooldown(userId, command)) {
       return safeReply(interaction, {
@@ -249,21 +276,40 @@ async function bootstrap() {
     const commandData = client.commands.get(interaction.commandName);
     if (!commandData) return;
 
+    const inFlightToken = {};
+    inFlightCommands.set(executionKey, inFlightToken);
+    let commandExecution;
     try {
       if (!interaction.deferred && !interaction.replied && interaction.commandName !== 'announce') {
         await safeDeferReply(interaction, { flags: MessageFlags.Ephemeral });
       }
 
+      commandExecution = Promise.resolve().then(() => commandData.execute(interaction));
+      inFlightCommands.set(executionKey, commandExecution);
+      const clearInFlightCommand = () => {
+        if (inFlightCommands.get(executionKey) === commandExecution) {
+          inFlightCommands.delete(executionKey);
+        }
+      };
+      commandExecution.then(
+        () => {
+          clearInFlightCommand();
+          setUserCooldown(userId, command, cooldown);
+        },
+        clearInFlightCommand
+      );
+
       await withTimeout(
-        commandData.execute(interaction),
-        command === 'group-sync'
-          ? TIMERS.GROUP_SYNC_COMMAND_TIMEOUT_MS
-          : TIMERS.COMMAND_EXECUTION_TIMEOUT_MS,
+        commandExecution,
+        COMMAND_EXECUTION_TIMEOUTS[command] || TIMERS.COMMAND_EXECUTION_TIMEOUT_MS,
         'Command took too long to execute'
       );
 
-      setUserCooldown(userId, command, cooldown);
     } catch (error) {
+      if (!commandExecution && inFlightCommands.get(executionKey) === inFlightToken) {
+        inFlightCommands.delete(executionKey);
+      }
+
       if (error instanceof UserFacingError) {
         await logError(error, client, { userId, command, context: 'USER_FACING_COMMAND_ERROR' });
         return await replyWithError(interaction, error);
@@ -273,14 +319,14 @@ async function bootstrap() {
         console.warn(`⏱️  /${command} timed out for ${interaction.user.tag}`);
         await logCommandResult(interaction, {
           type: 'error',
-          title: 'Command Timed Out',
+          title: 'Command Still Running After Response Timeout',
           command,
-          result: 'The command exceeded its execution time limit and may not have completed. Verify the resulting state before retrying.',
-          terminalResult: 'Command exceeded its execution time limit.',
+          result: 'The response wait limit expired, but the command continues running. Verify its final result before retrying.',
+          terminalResult: 'The response wait limit expired while the command was still running.',
           error,
         });
         await safeRespond(interaction, {
-          content: '⏱️ This is taking longer than expected. Please try again in a moment.',
+          content: '⏳ This command is taking longer than expected and is still running. Please do not retry until it finishes or staff confirm the result.',
           flags: MessageFlags.Ephemeral
         });
         return;

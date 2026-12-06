@@ -93,7 +93,18 @@ module.exports = {
         .setTitle(`${formattedTeamName} Official Roster`)
         .addFields(rosterFields);
 
-      return interaction.editReply({ embeds: [rosterEmbed], flags: MessageFlags.Ephemeral });
+      const response = await interaction.editReply({ embeds: [rosterEmbed], flags: MessageFlags.Ephemeral });
+      await logCommandResult(interaction, {
+        command: 'roster',
+        title: 'Team Roster Displayed',
+        details: [
+          { label: 'Team', value: `**${builderHelpers.getFormattedTeamName(selectedTeam)}**`, terminalValue: selectedTeam },
+        ],
+        result: 'The official team roster was generated and displayed.',
+        terminalResult: `Roster displayed for ${selectedTeam}.`,
+      });
+
+      return response;
     } catch (error) {
       await logCommandResult(interaction, {
         type: 'error',

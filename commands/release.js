@@ -14,7 +14,12 @@ const {
 } = require('../utils/spreadsheet-helpers');
 const { getRobloxUserProfile } = require('../utils/roblox-helpers');
 const { safeRoleRemove, safeFetchMember } = require('../utils/discord-helpers');
-const { canManageTeam, isLeagueAdmin, requireOfficialGuild } = require('../utils/validations');
+const {
+  canManageTeam,
+  canReleaseTeamMember,
+  isLeagueAdmin,
+  requireOfficialGuild,
+} = require('../utils/validations');
 const { updateTeamsRoster } = require('../utils/roster-updater');
 const { logCommandResult, logValidationFailure } = require('../utils/log-helpers');
 
@@ -83,6 +88,25 @@ module.exports = {
       return interaction.editReply({
         content: `❌ You do not have permission to release players from ${formattedTeamName}.`,
         flags: MessageFlags.Ephemeral
+      });
+    }
+    if (!canReleaseTeamMember(interaction.member, userId, teamInfo)) {
+      await logValidationFailure(interaction, {
+        title: 'Assistant Manager Cannot Release Manager',
+        command: 'release',
+        details: [
+          { label: 'Player', value: `**${displayName}** (\`${userId}\`)` },
+          { label: 'Team', value: formattedTeamName },
+        ],
+        terminalDetails: [
+          { label: 'Player', value: `${displayName} (${userId})` },
+          { label: 'Team', value: playerTeam },
+        ],
+        result: 'An assistant manager cannot release the team manager; no change was made.',
+      });
+      return interaction.editReply({
+        content: `❌ An Assistant Manager cannot release the Manager of ${formattedTeamName}. Please contact league administration.`,
+        flags: MessageFlags.Ephemeral,
       });
     }
 
@@ -156,6 +180,9 @@ module.exports = {
         if (!canManageTeam(interaction.member, teamInfo)) {
           return { released: false, reason: 'PERMISSION_CHANGED' };
         }
+        if (!canReleaseTeamMember(interaction.member, userId, teamInfo)) {
+          return { released: false, reason: 'HIERARCHY_CHANGED' };
+        }
 
         const isManager = teamInfo?.manager === userId;
         const isAssistant = teamInfo?.assistantManager === userId;
@@ -217,10 +244,27 @@ module.exports = {
       });
 
       if (!releaseResult.released) {
+        if (releaseResult.reason === 'HIERARCHY_CHANGED') {
+          await logValidationFailure(interaction, {
+            title: 'Release Blocked By Management Hierarchy',
+            command: 'release',
+            details: [
+              { label: 'Player', value: `**${displayName}** (\`${userId}\`)` },
+              { label: 'Team', value: formattedTeamName },
+            ],
+            terminalDetails: [
+              { label: 'Player', value: `${displayName} (${userId})` },
+              { label: 'Team', value: playerTeam },
+            ],
+            result: 'The player became the team manager while the release was processing; no change was made.',
+          });
+        }
         const failureMessage = releaseResult.reason === 'RESTRICTED'
           ? `❌ <@${userId}> is currently frozen from being released.`
           : releaseResult.reason === 'PERMISSION_CHANGED'
             ? `❌ You no longer have permission to release players from ${formattedTeamName}.`
+            : releaseResult.reason === 'HIERARCHY_CHANGED'
+              ? `❌ An Assistant Manager cannot release the Manager of ${formattedTeamName}. Please contact league administration.`
             : releaseResult.reason === 'SHEET_TEAM_MISMATCH'
               ? `❌ ${displayName} is not listed under ${formattedTeamName} in the Playersheet. No release or budget change was made. Contact staff to reconcile the records.`
               : '⚠️ This player’s contract changed while the release was processing. Refresh and try again.';

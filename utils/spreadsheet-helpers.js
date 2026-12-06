@@ -5,6 +5,8 @@ const { MessageFlags } = require('discord.js');
 const constants = require('../config/constants');
 const { GOOGLE_CREDENTIALS } = process.env;
 
+const SHEETS_REQUEST_TIMEOUT_MS = 30000;
+
 if (!constants.SPREADSHEET_ID) throw new Error('SPREADSHEET_ID is required.');
 if (!GOOGLE_CREDENTIALS) throw new Error('GOOGLE_CREDENTIALS is required.');
 
@@ -110,7 +112,7 @@ async function fetchSheetRange(range) {
     const response = await sheets.spreadsheets.values.get({
       spreadsheetId: constants.SPREADSHEET_ID,
       range,
-    }, { timeout: 15000 });
+    }, { timeout: SHEETS_REQUEST_TIMEOUT_MS });
     return response.data.values || [];
   } catch (error) {
     const safeError = safeSheetsError(`read of "${range}"`, error);
@@ -194,7 +196,7 @@ async function getContractData(robloxId, teamName) {
         "'[PSL26] Playersheet'!E15:V",
         "'[PSL26] Squadsheets'!A1:ZZ200",
       ],
-    }, { timeout: 15000 });
+    }, { timeout: SHEETS_REQUEST_TIMEOUT_MS });
   } catch (error) {
     const safeError = safeSheetsError('contract data read', error);
     console.error(`❌ [Google Sheets] ${safeError.message}`);
@@ -368,7 +370,7 @@ async function updatePlayerTeamInSheet(robloxId, newTeamName, newRoleName, expec
           { range: targetRoleCell, values: [[formattedRoleValue]] },
         ],
       },
-    }, { timeout: 15000 });
+    }, { timeout: SHEETS_REQUEST_TIMEOUT_MS });
 
     return { success: true, cells: [targetTeamCell, targetRoleCell], values: [formattedTeamValue, formattedRoleValue] };
   } catch (error) {

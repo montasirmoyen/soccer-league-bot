@@ -63,9 +63,6 @@ module.exports = {
         });
       }
 
-      cooldowns.set(userId, now);
-      setTimeout(() => cooldowns.delete(userId), cooldownAmount);
-
       const informationEmbed = buildPSLEmbed(interaction.client, constants.DEFAULT_EMBED_COLOR)
         .setTitle('📝 Player Information Registered')
         .setThumbnail(user.displayAvatarURL({ dynamic: true }))
@@ -93,9 +90,20 @@ module.exports = {
       }
 
       await playerInformationChannel.send({ content: `<@${userId}>`, embeds: [informationEmbed] });
-      
+      cooldowns.set(userId, now);
+      setTimeout(() => cooldowns.delete(userId), cooldownAmount);
+
       await interaction.editReply({
         content: '✅ Your player information has been posted successfully!'
+      });
+      await logCommandResult(interaction, {
+        command: 'send-information',
+        title: 'Player Information Posted',
+        details: [
+          { label: 'Player', value: `**${displayName}** (\`${userId}\`)`, terminalValue: `${displayName} (${userId})` },
+        ],
+        result: 'The player information was posted successfully. User-provided content is not included in this audit log.',
+        terminalResult: 'Player information posted.',
       });
 
     } catch (error) {

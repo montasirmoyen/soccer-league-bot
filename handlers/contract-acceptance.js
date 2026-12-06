@@ -10,6 +10,7 @@ const {
   formatCurrency,
   formatBudgetChange,
 } = require('../utils/spreadsheet-helpers');
+const { getAlreadyContractedFailureMessage } = require('../utils/acceptance-failure-message');
 const { getRobloxUserProfile } = require('../utils/roblox-helpers');
 const { safeFetchMember, safeRoleAdd } = require('../utils/discord-helpers');
 const { logError } = require('../utils/error-handler');
@@ -372,7 +373,10 @@ function createContractAcceptanceHandler(dependencies) {
           WINDOW_OPEN: 'The transfer window **opened** while you were reviewing this offer. Use a regular contract instead.',
           TEAM_ALLOWED: `${formattedTeamName} is allowed to offer contracts freely while the transfer window is closed. Use a regular contract instead.`,
           WINDOW_CLOSED: 'The transfer window is **closed** and this team is not on the allowed list.',
-          ALREADY_CONTRACTED: `You are already registered with **${builderHelpers.getFormattedTeamName(acceptance.activeContract.teamName)}**.`,
+          ALREADY_CONTRACTED: getAlreadyContractedFailureMessage(
+            acceptance.activeContract,
+            builderHelpers.getFormattedTeamName
+          ),
           ROSTER_FULL: `${formattedTeamName}'s roster has since reached its limit.`,
         };
         return failWithEmbed('❌ Contract Failed', failureMessages[acceptance.reason] || 'The contract could not be accepted.');
@@ -602,22 +606,37 @@ function createContractAcceptanceHandler(dependencies) {
 
     const isEmergency = action.startsWith('emergency');
     const isRefuse = action === 'refuse' || action === 'emergencyrefuse';
+    let acceptanceContinuesInBackground = false;
 
     try {
       if (isRefuse) {
         await handleRefusal(interaction, client, teamName, userId, issuerId, isEmergency);
       } else {
+        const acceptancePromise = Promise.resolve().then(
+          () => processAcceptance(interaction, client, teamName, userId, issuerId, isEmergency)
+        );
+        acceptanceContinuesInBackground = true;
+        acceptancePromise.then(
+          () => clearPlayerOperation(userId),
+          () => clearPlayerOperation(userId)
+        );
         await withTimeout(
-          processAcceptance(interaction, client, teamName, userId, issuerId, isEmergency),
+          acceptancePromise,
           timers.ACCEPT_FLOW_TIMEOUT_MS,
           'Acceptance flow took too long'
         );
       }
     } catch (error) {
+      const acceptanceTimedOut = error?.name === 'TimeoutError';
       await logError(error, client, { userId, teamName, action, context: 'BUTTON_INTERACTION_ERROR' });
-      await interaction.editReply({ content: '❌ An error occurred processing your response. Please contact staff.', components: [] }).catch(console.warn);
+      await interaction.editReply({
+        content: acceptanceTimedOut
+          ? '⏳ Your contract acceptance is still processing. Do not submit another offer for now; wait for the result or contact staff.'
+          : '❌ An error occurred processing your response. Please contact staff.',
+        components: [],
+      }).catch(console.warn);
     } finally {
-      clearPlayerOperation(userId);
+      if (!acceptanceContinuesInBackground) clearPlayerOperation(userId);
     }
   }
 

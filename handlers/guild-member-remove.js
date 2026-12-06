@@ -179,15 +179,20 @@ module.exports = {
         const robloxUserId = userResponse.id;
         const groupMembership = await getGroupMembership(constants.ROBLOX_GROUP_ID, robloxUserId);
 
-        const userRoleIds = groupMembership.roles.map(rolePath => rolePath.split('/').pop());
-        const roleIdsToRemove = userRoleIds.filter(roleId => !ROLE_IDS_TO_NOT_REMOVE.includes(roleId));
+        if (!groupMembership) {
+          console.log(`[guild-member-remove.js] Roblox account ${displayName} (${robloxUserId}) is not in group ${constants.ROBLOX_GROUP_ID}; no roles to unassign.`);
+        } else {
+          const userRoleIds = (Array.isArray(groupMembership.roles) ? groupMembership.roles : [])
+            .map(rolePath => rolePath.split('/').pop());
+          const roleIdsToRemove = userRoleIds.filter(roleId => !ROLE_IDS_TO_NOT_REMOVE.includes(roleId));
 
-        for (const roleId of roleIdsToRemove) {
-          await updateGroupRoleset(constants.ROBLOX_GROUP_ID, groupMembership.path, roleId, 'unassignRole');
-          await sleep(UNASSIGN_INTERVAL);
+          for (const roleId of roleIdsToRemove) {
+            await updateGroupRoleset(constants.ROBLOX_GROUP_ID, groupMembership.path, roleId, 'unassignRole');
+            await sleep(UNASSIGN_INTERVAL);
+          }
+
+          console.log(`[guild-member-remove.js] Unassigned ${roleIdsToRemove.length} roles from Roblox user ${displayName} (${robloxUserId})`);
         }
-
-        console.log(`[guild-member-remove.js] Unassigned ${roleIdsToRemove.length} roles from Roblox user ${displayName} (${robloxUserId})`);
       }
 
       if (rosterNeedsUpdate) {

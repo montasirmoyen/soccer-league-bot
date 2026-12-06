@@ -219,7 +219,7 @@ module.exports = {
           });
 
           return interaction.editReply({
-            content: `❌ Unable to send a DM to <@${userId}>. They may have **DMs disabled** or **blocked the bot**. \nPlease ask them to enable DMs from server members and try again.\n 1. Right-click the server icon and select "**Privacy Settings**".\n 2. Ensure "**Allow DMs from other members**" is enabled.\n 3. Try running the command again.`,
+            content: `❌ Unable to send a DM to <@${userId}>. They may have DMs disabled, blocked the bot, or left the server. Ask them to rejoin and enable DMs from server members, then try again.`,
             flags: MessageFlags.Ephemeral,
           });
         }

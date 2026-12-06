@@ -51,6 +51,16 @@ function canManageTeam(member, teamInfo) {
   return isLeagueAdmin(member) || isTeamStaff(teamInfo, member.id);
 }
 
+function canReleaseTeamMember(member, targetUserId, teamInfo) {
+  if (!canManageTeam(member, teamInfo)) return false;
+  if (isLeagueAdmin(member)) return true;
+
+  const isManager = isTeamManager(teamInfo, member.id);
+  const isAssistant = teamInfo?.assistantManager === member.id;
+  const targetIsManager = teamInfo?.manager === targetUserId;
+  return !(targetIsManager && isAssistant && !isManager);
+}
+
 function isRosterFull(squad) {
   return squad.length >= constants.MAX_ROSTER_SIZE;
 }
@@ -87,6 +97,7 @@ module.exports = {
   isTeamStaff,
   isTeamManager,
   canManageTeam,
+  canReleaseTeamMember,
   isRosterFull,
   validateGuild,
   requireOfficialGuild,

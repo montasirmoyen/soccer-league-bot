@@ -9,8 +9,8 @@ const constants = require('../config/constants')
 const { logError } = require('../utils/error-handler');
 const { randomUUID } = require('crypto');
 
-const TEAM_BUDGET_LOCK_WAIT_MS = 15000;
-const TEAM_BUDGET_LOCK_LEASE_MS = 120000;
+const TEAM_BUDGET_LOCK_WAIT_MS = 2 * 60 * 1000;
+const TEAM_BUDGET_LOCK_LEASE_MS = 5 * 60 * 1000;
 
 const delay = (ms) => new Promise(resolve => setTimeout(resolve, ms));
 
@@ -68,6 +68,7 @@ module.exports = {
     const normalizedTeamName = teamName.toUpperCase();
     const lockToken = randomUUID();
     const startedAt = Date.now();
+    let retryDelayMs = 250;
 
     while (Date.now() - startedAt < TEAM_BUDGET_LOCK_WAIT_MS) {
       const now = new Date();
@@ -124,7 +125,8 @@ module.exports = {
         throw new Error(`Team ${normalizedTeamName} has a pending spreadsheet sync that requires staff reconciliation.`);
       }
 
-      await delay(250);
+      await delay(retryDelayMs);
+      retryDelayMs = Math.min(retryDelayMs * 2, 2000);
     }
 
     throw new Error(`Timed out waiting for the budget lock for team ${normalizedTeamName}.`);
